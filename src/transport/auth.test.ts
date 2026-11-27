@@ -1,13 +1,14 @@
 /* Copyright(C) 2019-2026, HJD (https://github.com/hjdhjd). All rights reserved.
  *
  * auth.test.ts: Unit tests for the authentication session - the UniFi OS credential handshake, its CSRF token read from the controller root ahead of its one login,
- * the cookie/CSRF capture and stripping, the throw-on-failure contract and the answers that are no verdict on the credentials, the logout / reauthenticate paths,
- * the relogin's single-flight coalescing and the probe's mark it carries through an open breaker, the failures a relogin rethrows, and the stale-session guards.
+ * the cookie/CSRF capture and stripping, the throw-on-failure contract with the controller's reason a refused sign-in carries and the answers that are no verdict
+ * on the credentials, the logout / reauthenticate paths, the relogin's single-flight coalescing and the probe's mark it carries through an open breaker, the
+ * failures a relogin rethrows, and the stale-session guards.
  * Driven against an undici MockAgent so the handshake exercises the real transport path, and over a loopback peer where a row reads what the owned pool's retry
  * decision hands the handshake, which a MockAgent never reaches.
  */
 import { PROTECT_API_ERROR_LIMIT, PROTECT_API_RETRY_INTERVAL } from "../shared/settings.ts";
-import { ProtectAuthError, ProtectNetworkError, ProtectRequestError, ProtectThrottledError } from "../shared/errors.ts";
+import { ProtectAuthError, ProtectAuthorizationError, ProtectNetworkError, ProtectRequestError, ProtectThrottledError, isControllerRefusal } from "../shared/errors.ts";
 import { channels, subscribeToChannel } from "../shared/diagnostics.ts";
 import { describe, test } from "node:test";
 import { makeMockTransport, url } from "./mock-controller.helpers.ts";
@@ -24,6 +25,9 @@ import diagnosticsChannel from "node:diagnostics_channel";
 // The login endpoint path and the controller-root path the handshake uses, relative to the mock controller origin.
 const LOGIN_PATH = "/api/auth/login";
 const ROOT_PATH = "/";
+
+// The generic sentence a sign-in failure carries, written out here rather than imported from the session, so the suite holds its wording.
+const SIGN_IN_FAILED = "Unable to authenticate with the UniFi Protect controller. Please check the configured address, username, and password.";
 
 // Answer the controller root, the first request of every handshake, with a 200 carrying the given CSRF token, or none when the row names none.
 function interceptRoot(pool: Interceptable, token?: string): void {
@@ -142,6 +146,118 @@ describe("AuthSession", () => {
       pool.intercept({ method: "POST", path: LOGIN_PATH }).reply(401, "bad creds");
 
       await assert.rejects(auth.login({ host, password: "p", username: "u" }), ProtectAuthError);
+      assert.equal(auth.isAuthenticated, false);
+      agent.assertNoPendingInterceptors();
+    });
+
+    /* Each code UniFi OS names a refusal by, at the status it answers that code with, and the class and sentence the refusal throws. The sentences are written out
+     * here rather than read from the session, so a change to the wording is a change this table makes too. The multi-factor answer carries a session cookie beside
+     * its code and message, and the reason the error carries is its code and message alone.
+     */
+    const refusals = [
+
+      { code: "AUTHENTICATION_FAILED_ACCOUNT_LOCKED", errorClass: ProtectAuthError,
+        sentence: "The UniFi Protect controller refused the sign-in because the account is locked.", status: 403 },
+      { code: "AUTHENTICATION_FAILED_ACCOUNT_NOT_EXIST_LOCALLY", errorClass: ProtectAuthorizationError,
+        sentence: "The UniFi Protect controller refused the sign-in because the account has no access to this console.", status: 403 },
+      { code: "AUTHENTICATION_FAILED_ACCOUNT_PENDING", errorClass: ProtectAuthError,
+        sentence: "The UniFi Protect controller refused the sign-in because the account is pending activation.", status: 403 },
+      { code: "AUTHENTICATION_FAILED_DIRECTORY_UNREACHABLE_LDAP", errorClass: ProtectAuthError,
+        sentence: "The UniFi Protect controller could not check the sign-in because the console cannot reach its directory server.", status: 403 },
+      { code: "AUTHENTICATION_FAILED_INVALID_CREDENTIALS", errorClass: ProtectAuthError,
+        sentence: "The UniFi Protect controller refused the sign-in because the username or password is incorrect. Please check the configured username and password.",
+        status: 403 },
+      { code: "AUTHENTICATION_FAILED_NO_INTERNET", errorClass: ProtectAuthError,
+        sentence: "The UniFi Protect controller could not check the sign-in because the console has no internet connection.", status: 403 },
+      { code: "AUTHENTICATION_FAILED_NTP_OUT_OF_SYNC", errorClass: ProtectAuthError,
+        sentence: "The UniFi Protect controller could not check the sign-in because the console's clock is out of sync.", status: 403 },
+      { code: "AUTHENTICATION_FAILED_REACH_UI_DOMAIN", errorClass: ProtectAuthError,
+        sentence: "The UniFi Protect controller could not check the sign-in because the console cannot reach ui.com.", status: 403 },
+      { code: "AUTHENTICATION_FAILED_USER_INVALID_PERMISSION", errorClass: ProtectAuthorizationError,
+        sentence: "The UniFi Protect controller refused the sign-in because the account has no access to this console.", status: 403 },
+      { code: "AUTHENTICATION_FAILED_USER_IS_DEACTIVATED", errorClass: ProtectAuthError,
+        sentence: "The UniFi Protect controller refused the sign-in because the account is deactivated.", status: 403 },
+      { code: "MFA_AUTH_REQUIRED", errorClass: ProtectAuthError, extra: { data: { mfaCookie: "synthetic-cookie" } },
+        sentence: "The UniFi Protect controller refused the sign-in because the account requires multi-factor authentication, which this library cannot complete. " +
+          "Please use a local UniFi OS account without multi-factor authentication.", status: 499 },
+      { code: "USER_NOT_VERIFIED", errorClass: ProtectAuthError,
+        sentence: "The UniFi Protect controller refused the sign-in because the account is not verified.", status: 403 }
+    ];
+
+    for(const { code, errorClass, extra, sentence, status } of refusals) {
+
+      test("a login refused as " + code + " throws " + errorClass.name + " naming the reason and carrying it, with no session", async () => {
+
+        const { agent, host, pool, transport } = makeMockTransport();
+        const auth = new AuthSession({ transport });
+        const signInReason = { code, message: "A synthetic refusal." };
+
+        interceptRoot(pool, "fetched");
+        pool.intercept({ method: "POST", path: LOGIN_PATH }).reply(status, JSON.stringify({ ...signInReason, ...extra }));
+
+        await assert.rejects(auth.login({ host, password: "p", username: "u" }), { constructor: errorClass, message: sentence, signInReason, statusCode: status });
+        assert.equal(auth.isAuthenticated, false);
+        assert.deepEqual(auth.authHeaders(), {}, "a refused sign-in leaves no session, not even the token the root handed it");
+        agent.assertNoPendingInterceptors();
+      });
+    }
+
+    /* A refusal the vocabulary does not name. The generic AUTHENTICATION_FAILED, a code of any shape but capitals, digits and underscores, and a body carrying no
+     * string code and message keep the generic sentence, so nothing the controller wrote reaches the message, while a code of the quotable shape is named in it.
+     * The controller's text stays on the error's reason whenever the body carried a string code and message, and a body that did not leaves no reason at all.
+     */
+    const unnamed = [
+
+      { body: JSON.stringify({ code: "AUTHENTICATION_FAILED", message: "A synthetic refusal." }), name: "the generic code",
+        sentence: SIGN_IN_FAILED, signInReason: { code: "AUTHENTICATION_FAILED", message: "A synthetic refusal." } },
+      { body: JSON.stringify({ code: "AUTHENTICATION_FAILED_SYNTHETIC_CASE", message: "A synthetic refusal." }), name: "a code the library does not name",
+        sentence: "Unable to authenticate with the UniFi Protect controller, which refused the sign-in as AUTHENTICATION_FAILED_SYNTHETIC_CASE. Please check the " +
+          "configured address, username, and password.", signInReason: { code: "AUTHENTICATION_FAILED_SYNTHETIC_CASE", message: "A synthetic refusal." } },
+      { body: JSON.stringify({ code: "authentication failed", message: "Line one.\nLine two." }), name: "a lowercase code and a message spanning lines",
+        sentence: SIGN_IN_FAILED, signInReason: { code: "authentication failed", message: "Line one.\nLine two." } },
+      { body: JSON.stringify({ code: "A".repeat(65), message: "A synthetic refusal." }), name: "a code longer than the quotable shape allows",
+        sentence: SIGN_IN_FAILED, signInReason: { code: "A".repeat(65), message: "A synthetic refusal." } },
+      { body: JSON.stringify({ code: 403, message: "A synthetic refusal." }), name: "a code that is not a string", sentence: SIGN_IN_FAILED, signInReason: undefined },
+      { body: JSON.stringify({ code: "AUTHENTICATION_FAILED_INVALID_CREDENTIALS" }), name: "a code with no message", sentence: SIGN_IN_FAILED,
+        signInReason: undefined },
+      { body: JSON.stringify([ "AUTHENTICATION_FAILED_INVALID_CREDENTIALS", "A synthetic refusal." ]), name: "a body that is not a record", sentence: SIGN_IN_FAILED,
+        signInReason: undefined },
+      { body: "bad creds", name: "a body that is not JSON", sentence: SIGN_IN_FAILED, signInReason: undefined }
+    ];
+
+    for(const { body, name, sentence, signInReason } of unnamed) {
+
+      test("a login refused with " + name + " throws ProtectAuthError carrying the library's sentence", async () => {
+
+        const { agent, host, pool, transport } = makeMockTransport();
+        const auth = new AuthSession({ transport });
+
+        interceptRoot(pool);
+        pool.intercept({ method: "POST", path: LOGIN_PATH }).reply(403, body);
+
+        await assert.rejects(auth.login({ host, password: "p", username: "u" }), { constructor: ProtectAuthError, message: sentence, signInReason, statusCode: 403 });
+        assert.equal(auth.isAuthenticated, false);
+        agent.assertNoPendingInterceptors();
+      });
+    }
+
+    test("a login answered 429 with a refusal code throws ProtectRequestError, a rate limit rather than a refused sign-in", async () => {
+
+      const { agent, host, pool, transport } = makeMockTransport();
+      const auth = new AuthSession({ transport });
+
+      // The status alone decides whether the answer is a verdict on the credentials, so a code in the body of a rate limit leaves it the request error it is.
+      interceptRoot(pool);
+      pool.intercept({ method: "POST", path: LOGIN_PATH }).reply(429, JSON.stringify({ code: "AUTHENTICATION_FAILED_LIMIT_REACHED", message: "A synthetic limit." }));
+
+      await assert.rejects(auth.login({ host, password: "p", username: "u" }), (error: unknown) => {
+
+        assert.ok(error instanceof ProtectRequestError);
+        assert.equal(error.statusCode, 429);
+        assert.equal(isControllerRefusal(error), true, "a rate limit backs off on the refusal schedule");
+
+        return true;
+      });
       assert.equal(auth.isAuthenticated, false);
       agent.assertNoPendingInterceptors();
     });
@@ -485,24 +601,51 @@ describe("AuthSession", () => {
       });
     }
 
-    test("a relogin whose sign-in the controller refuses resolves false, publishing its outcome", async () => {
+    test("a relogin whose sign-in the controller refuses rejects with the sign-in error carrying the reason, publishing its outcome first", async () => {
 
       const { agent, host, pool, transport } = makeMockTransport();
       const auth = new AuthSession({ transport });
       const outcomes: AuthReloginPayload[] = [];
+      const signInReason = { code: "AUTHENTICATION_FAILED_INVALID_CREDENTIALS", message: "A synthetic refusal." };
 
       interceptRoot(pool);
       pool.intercept({ method: "POST", path: LOGIN_PATH }).reply(200, "", { headers: { "set-cookie": "TOKEN=old", "x-csrf-token": "csrf1" } });
 
       await auth.login({ host, password: "p", username: "u" });
 
-      // A rejected sign-in is the handshake answer that judges the credentials, so the relogin settles false, and the request that met the 401 is handed its own 401.
+      // A refused sign-in is the handshake answer that judges the credentials, so the relogin publishes its one outcome and then throws the error naming why.
       interceptRoot(pool);
-      pool.intercept({ method: "POST", path: LOGIN_PATH }).reply(401, "bad creds");
+      pool.intercept({ method: "POST", path: LOGIN_PATH }).reply(403, JSON.stringify(signInReason));
 
       using reloginSubscription = subscribeToChannel(channels.authRelogin, (payload) => void outcomes.push(payload));
 
-      assert.equal(await auth.reauthenticate(), false);
+      await assert.rejects(auth.reauthenticate(), { constructor: ProtectAuthError, message: "The UniFi Protect controller refused the sign-in because the username or " +
+        "password is incorrect. Please check the configured username and password.", signInReason, statusCode: 403 });
+      assert.deepEqual(outcomes, [{ success: false }], "a refused relogin publishes exactly one outcome");
+      assert.equal(auth.isAuthenticated, false);
+      agent.assertNoPendingInterceptors();
+    });
+
+    test("a 401 whose relogin the controller refuses throws the sign-in error carrying the reason rather than the 401", async () => {
+
+      const { agent, auth, host, pool, transport } = makeWiredSession();
+      const outcomes: AuthReloginPayload[] = [];
+      const signInReason = { code: "AUTHENTICATION_FAILED_USER_INVALID_PERMISSION", message: "A synthetic refusal." };
+
+      interceptRoot(pool);
+      pool.intercept({ method: "POST", path: LOGIN_PATH }).reply(200, "", { headers: { "set-cookie": "TOKEN=old", "x-csrf-token": "csrf1" } });
+
+      await auth.login({ host, password: "p", username: "u" });
+
+      // The request meets a 401, its relogin's login is refused, and the request throws the refusal the relogin rethrows rather than handing back its own 401.
+      pool.intercept({ method: "GET", path: "/guarded" }).reply(401, "stale");
+      interceptRoot(pool);
+      pool.intercept({ method: "POST", path: LOGIN_PATH }).reply(403, JSON.stringify(signInReason));
+
+      using reloginSubscription = subscribeToChannel(channels.authRelogin, (payload) => void outcomes.push(payload));
+
+      await assert.rejects(transport.send(url(host, "/guarded")), { constructor: ProtectAuthorizationError,
+        message: "The UniFi Protect controller refused the sign-in because the account has no access to this console.", signInReason, statusCode: 403 });
       assert.deepEqual(outcomes, [{ success: false }]);
       assert.equal(auth.isAuthenticated, false);
       agent.assertNoPendingInterceptors();
@@ -733,6 +876,39 @@ describe("AuthSession", () => {
       });
 
       assert.equal(await auth.reauthenticate(), false);
+      assert.equal(auth.isAuthenticated, false);
+      assert.deepEqual(auth.authHeaders(), {});
+      agent.assertNoPendingInterceptors();
+    });
+
+    test("a relogin whose login is refused after a logout resolves false rather than throwing the refusal", async () => {
+
+      const { agent, host, pool, transport } = makeMockTransport();
+      const auth = new AuthSession({ transport });
+      const outcomes: AuthReloginPayload[] = [];
+
+      interceptRoot(pool);
+      pool.intercept({ method: "POST", path: LOGIN_PATH }).reply(200, "", { headers: { "set-cookie": "TOKEN=old", "x-csrf-token": "csrf1" } });
+
+      await auth.login({ host, password: "p", username: "u" });
+
+      // The controller refuses the relogin with a coded reason, but the logout lands as its login is sent: the refusal judged credentials the caller has already
+      // put down, so the relogin settles false as a stale success does, rather than throwing a refusal into a session that has ended.
+      interceptRoot(pool, "fetched");
+      pool.intercept({ method: "POST", path: LOGIN_PATH })
+        .reply(403, JSON.stringify({ code: "AUTHENTICATION_FAILED_INVALID_CREDENTIALS", message: "A synthetic refusal." }));
+
+      using startSubscription = subscribeToChannel(channels.httpRequestStart, (payload) => {
+
+        if(payload.method === "POST") {
+
+          auth.logout();
+        }
+      });
+      using reloginSubscription = subscribeToChannel(channels.authRelogin, (payload) => void outcomes.push(payload));
+
+      assert.equal(await auth.reauthenticate(), false);
+      assert.deepEqual(outcomes, [{ success: false }]);
       assert.equal(auth.isAuthenticated, false);
       assert.deepEqual(auth.authHeaders(), {});
       agent.assertNoPendingInterceptors();

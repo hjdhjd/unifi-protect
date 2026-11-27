@@ -200,41 +200,71 @@ export class ProtectStallError extends RecoverableError {
 }
 
 /**
- * Authentication failed: invalid credentials, an expired session that could not be renewed, or a CSRF-token rotation that did not complete. Fatal because retrying
- * with the same credentials reproduces the failure.
+ * Authentication failed: the controller refused the sign-in, an expired session could not be renewed, or a CSRF-token rotation did not complete. A refused sign-in
+ * carries the controller's reason as `signInReason` when its answer named one, and its message names that reason in the library's words, which can be a condition
+ * of the console rather than of the account, such as a console with no internet connection. Fatal because retrying with the same credentials reproduces the
+ * failure until the account is corrected or the console's condition clears.
  *
  * @category Errors
  */
 export class ProtectAuthError extends FatalError {
 
-  /** The HTTP status that triggered the classification, when the failure originated from a response (typically `401`). */
+  /** The controller's reason for refusing the sign-in, when the failure is a refused sign-in whose answer named one. */
+  readonly signInReason: ProtectSignInReason | undefined;
+
+  /**
+   * The HTTP status that triggered the classification, when the failure originated from a response: typically `401` for a request, and the login's own status for
+   * a refused sign-in, `403` for most reasons and `499` for an account that requires multi-factor authentication.
+   */
   readonly statusCode: number | undefined;
 
-  constructor(message: string, options?: { cause?: unknown; statusCode?: number }) {
+  constructor(message: string, options?: { cause?: unknown; signInReason?: ProtectSignInReason; statusCode?: number }) {
 
     super(message, { cause: options?.cause });
 
+    this.signInReason = options?.signInReason;
     this.statusCode = options?.statusCode;
   }
 }
 
 /**
- * The credentials authenticated but lack the privilege the operation requires (typically a `403`; Protect reserves many operations for administrator accounts).
+ * The credentials authenticated but lack the privilege the operation requires (typically a `403`; Protect reserves many operations for administrator accounts), or
+ * the controller refused the sign-in of an account it knows but that has no access to this console, which carries the controller's reason as `signInReason`.
  * Fatal because the same account will keep being refused.
  *
  * @category Errors
  */
 export class ProtectAuthorizationError extends FatalError {
 
-  /** The HTTP status that triggered the classification, when the failure originated from a response (typically `403`). */
+  /** The controller's reason for refusing the sign-in, when the failure is a refused sign-in whose answer named one. */
+  readonly signInReason: ProtectSignInReason | undefined;
+
+  /** The HTTP status that triggered the classification, when the failure originated from a response (typically `403`, a refused sign-in's included). */
   readonly statusCode: number | undefined;
 
-  constructor(message: string, options?: { cause?: unknown; statusCode?: number }) {
+  constructor(message: string, options?: { cause?: unknown; signInReason?: ProtectSignInReason; statusCode?: number }) {
 
     super(message, { cause: options?.cause });
 
+    this.signInReason = options?.signInReason;
     this.statusCode = options?.statusCode;
   }
+}
+
+/**
+ * The reason a UniFi OS console gave for refusing a sign-in, carried as `signInReason` on the {@link ProtectAuthError} or {@link ProtectAuthorizationError} the
+ * refusal throws. It holds the `code` and `message` of the controller's answer and nothing else from it. The error's own message is the library's sentence for the
+ * code, so the controller's text is read here rather than from that message.
+ *
+ * @category Errors
+ */
+export interface ProtectSignInReason {
+
+  /** The controller's code for the refusal, such as `"AUTHENTICATION_FAILED_INVALID_CREDENTIALS"`. */
+  readonly code: string;
+
+  /** The controller's own description of the refusal, in its words. */
+  readonly message: string;
 }
 
 /**
@@ -333,8 +363,9 @@ export class ProtectConfigurationError extends FatalError {
  * diagnostics surface can report the precise point of failure rather than a generic "connect failed." A login or reachability failure is not wrapped here: a
  * transport-level failure reaching the endpoint propagates as its own typed error
  * (`ProtectNetworkError`, `ProtectTimeoutError`, `ProtectThrottledError`, `ProtectAbortedError`), and a login failure as `ProtectAuthError` when the controller
- * rejected the sign-in or as `ProtectRequestError` when it answered with a status that is no verdict on the credentials (a readiness answer in the transport's
- * retried set, a rate limit, a 3xx, or a 5xx outside the retried set).
+ * refused the sign-in, or `ProtectAuthorizationError` when it refused an account that has no access to this console, each carrying the controller's reason, or as
+ * `ProtectRequestError` when it answered with a status that is no verdict on the credentials (a readiness answer in the transport's retried set, a rate limit, a
+ * 3xx, or a 5xx outside the retried set).
  *
  * @category Errors
  */
@@ -354,8 +385,9 @@ export class ProtectBootstrapError extends FatalError {
 /**
  * The stages of the `connect()` sequence, used to tag a {@link ProtectBootstrapError}. The sequence authenticates, fetches the bootstrap document, parses it, applies
  * it, then subscribes to the realtime stream; only the fetch, parse and apply stages are wrapped as a bootstrap error. A login failure already propagates as its own
- * typed error - `ProtectAuthError` (fatal) when the controller rejected the sign-in, `ProtectRequestError` (fatal) when it answered with a status that is no verdict on
- * the credentials - and a reachability failure as `ProtectNetworkError` (recoverable). A failure to open the realtime subscription propagates unwrapped rather than
+ * typed error - `ProtectAuthError` (fatal) when the controller refused the sign-in, `ProtectAuthorizationError` (fatal) when it refused an account that has no access
+ * to this console, `ProtectRequestError` (fatal) when it answered with a status that is no verdict on the credentials - and a reachability failure as
+ * `ProtectNetworkError` (recoverable). A failure to open the realtime subscription propagates unwrapped rather than
  * tagged with any stage, so `"login"` and `"subscribe"` name stages of the sequence without either one being a tag a caller will observe on a thrown
  * `ProtectBootstrapError`.
  *
@@ -574,9 +606,10 @@ export function formatErrorChain(error: unknown): string {
 /**
  * Whether a failure is the controller refusing in a way that asking again sooner cannot change: a refused identity or privilege, as {@link isSignInRefusal} reads
  * one, or a refused request rate, the HTTP 429 the transport classifies as a {@link ProtectRequestError}. In each the controller answered, and its answer stands
- * until a person corrects the credentials or the privilege, or the controller lifts its limit, so a caller retrying a connection waits for any of them on the slower
- * `PROTECT_RECOVERY_REFUSAL_SCHEDULE_MS` rather than at the pace it keeps for a controller it cannot reach. The library's own recovery chooses its schedule by this
- * reading, so a connect retry that branches on it walks that schedule for exactly the failures recovery walks it for.
+ * until a person corrects the credentials or the privilege, the console's condition that kept it from checking a sign-in clears, or the controller lifts its
+ * limit, so a caller retrying a connection waits for any of them on the slower `PROTECT_RECOVERY_REFUSAL_SCHEDULE_MS` rather than at the pace it keeps for a
+ * controller it cannot reach. The library's own recovery chooses its schedule by this reading, so a connect retry that branches on it walks that schedule for
+ * exactly the failures recovery walks it for.
  *
  * It pairs with {@link isSignInRefusal}, the narrower reading: this one chooses the schedule, and that one chooses how a loss is announced, because a refused
  * sign-in waits on a person to correct the credentials while a rate limit is the controller asking to be asked less often.
@@ -601,10 +634,11 @@ export function isControllerRefusal(error: unknown): boolean {
 }
 
 /**
- * Whether a failure is the controller refusing the sign-in, on either ground: the identity itself, which the transport classifies as a {@link ProtectAuthError},
- * or a privilege the identity lacks, which it classifies as a {@link ProtectAuthorizationError}. It is the narrower reading of a refusal, and it chooses the
- * library's refused announcement, because nothing changes until a person corrects the credentials or the privilege. It chooses no schedule: a caller retrying a
- * connection chooses its schedule by {@link isControllerRefusal}, which reads a refused sign-in and a rate limit alike.
+ * Whether a failure is the controller refusing the sign-in: the identity itself, or a condition of the console that kept it from checking the identity, which the
+ * library classifies as a {@link ProtectAuthError}, or a privilege the identity lacks, which it classifies as a {@link ProtectAuthorizationError}. It is the
+ * narrower reading of a refusal, and it chooses the library's refused announcement, because nothing changes until a person corrects the credentials or the
+ * privilege, or the console's condition clears. It chooses no schedule: a caller retrying a connection chooses its schedule by {@link isControllerRefusal}, which
+ * reads a refused sign-in and a rate limit alike.
  *
  * A {@link ProtectBootstrapError} handed in is read by the `cause` it carries, because a refused bootstrap read arrives wrapped in that error at the fetch stage,
  * and no further, so a bootstrap error wrapping another bootstrap error answers false. Every other error is read as itself, so a network fault carrying a refusal

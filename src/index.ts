@@ -19,12 +19,12 @@
 // The test the next contributor applies to any new symbol: does a consumer construct or call it (value), receive it (type), or neither (internal)? That keeps this file
 // a deliberate, reviewable contract rather than whatever each module happens to export.
 
-// Errors - the typed hierarchy. Consumers branch on these with `instanceof`, so they are value exports; the bootstrap-stage tag is a type.
+// Errors - the typed hierarchy. Consumers branch on these with `instanceof`, so they are value exports; the bootstrap-stage tag and the sign-in reason are types.
 export { FatalError, ProtectAbortedError, ProtectAuthError, ProtectAuthorizationError, ProtectBootstrapError, ProtectCertificateError, ProtectCodecChangeError,
   ProtectConfigurationError, ProtectError, ProtectLivestreamAudioError, ProtectLivestreamRouteError, ProtectLivestreamUnavailableError, ProtectNetworkError,
   ProtectProtocolError, ProtectRequestError, ProtectStallError, ProtectThrottledError, ProtectTimeoutError, ProtectUnsupportedError,
   RecoverableError } from "./shared/errors.ts";
-export type { ProtectBootstrapStage } from "./shared/errors.ts";
+export type { ProtectBootstrapStage, ProtectSignInReason } from "./shared/errors.ts";
 
 // The rendering a consumer logs a failure through, so the diagnosis a wrapped error carries below the sentence that was caught reaches an operator, and the
 // readings of a controller's refusal, each opening the bootstrap wrapper: isControllerRefusal, a refused sign-in or a rate limit alike, which a consumer's own

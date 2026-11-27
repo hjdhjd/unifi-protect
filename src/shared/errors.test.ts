@@ -150,6 +150,16 @@ describe("typed error fields and cause chaining", () => {
     assert.equal(new ProtectAuthorizationError("m", { statusCode: 403 }).statusCode, 403);
   });
 
+  test("ProtectAuthError and ProtectAuthorizationError carry the controller's sign-in reason when given one", () => {
+
+    const signInReason = { code: "AUTHENTICATION_FAILED_INVALID_CREDENTIALS", message: "A synthetic refusal." };
+
+    assert.deepEqual(new ProtectAuthError("m", { signInReason, statusCode: 403 }).signInReason, signInReason);
+    assert.deepEqual(new ProtectAuthorizationError("m", { signInReason, statusCode: 403 }).signInReason, signInReason);
+    assert.equal(new ProtectAuthError("m", { statusCode: 401 }).signInReason, undefined, "an error from a request's 401 carries no reason");
+    assert.equal(new ProtectAuthorizationError("m", { statusCode: 403 }).signInReason, undefined, "and neither does one from a request's 403");
+  });
+
   test("ProtectNetworkError resolves its code from the cause chain when not given explicitly", () => {
 
     const errno = Object.assign(new Error("getaddrinfo ENOTFOUND"), { code: "ENOTFOUND" });
@@ -316,6 +326,14 @@ describe("isSignInRefusal", () => {
     assert.equal(isSignInRefusal(new ProtectAuthorizationError("authz", { statusCode: 403 })), true, "and so is a refused privilege");
   });
 
+  test("recognizes a refused sign-in carrying the controller's reason, whatever its class", () => {
+
+    const signInReason = { code: "AUTHENTICATION_FAILED_NO_INTERNET", message: "A synthetic refusal." };
+
+    assert.equal(isSignInRefusal(new ProtectAuthError("auth", { signInReason, statusCode: 403 })), true, "a refusal carrying a reason is a refused sign-in");
+    assert.equal(isSignInRefusal(new ProtectAuthorizationError("authz", { signInReason, statusCode: 403 })), true, "and so is a privilege refusal carrying one");
+  });
+
   test("reads a bootstrap error by the cause it carries", () => {
 
     // A refused bootstrap read arrives wrapped at the fetch stage, so this is the shape a refused recovery re-bootstrap arrives in.
@@ -369,6 +387,15 @@ describe("resolveErrnoCause", () => {
   test("returns undefined for an error whose code is not a string", () => {
 
     assert.equal(resolveErrnoCause(Object.assign(new Error("x"), { code: 42 })), undefined);
+  });
+
+  test("returns undefined for a sign-in error, whose controller code is no errno", () => {
+
+    // The controller's code lives on the reason rather than as a `code` of the error's own, so no reader of an errno mistakes a refused sign-in for a socket fault.
+    const signInReason = { code: "AUTHENTICATION_FAILED_INVALID_CREDENTIALS", message: "A synthetic refusal." };
+
+    assert.equal(resolveErrnoCause(new ProtectAuthError("auth", { signInReason, statusCode: 403 })), undefined);
+    assert.equal(resolveErrnoCause(new ProtectAuthorizationError("authz", { signInReason, statusCode: 403 })), undefined);
   });
 
   test("returns undefined for non-error and code-less inputs", () => {

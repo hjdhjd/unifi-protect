@@ -284,9 +284,10 @@ export class ProtectClient implements AsyncDisposable {
    *
    * @returns A fully-ready client.
    *
-   * @throws {@link ProtectConfigurationError} when no URL can carry the controller address, {@link ProtectAuthError} on bad credentials, {@link ProtectNetworkError}
-   *   when the controller is unreachable, {@link ProtectBootstrapError} when the bootstrap cannot be fetched, parsed or applied - and any other typed `FatalError` the
-   *   login or fetch surfaces. No partial client escapes a failure.
+   * @throws {@link ProtectConfigurationError} when no URL can carry the controller address, {@link ProtectAuthError} when the controller refuses the sign-in,
+   *   {@link ProtectAuthorizationError} when it refuses an account that has no access to this console, {@link ProtectNetworkError} when the controller is
+   *   unreachable, {@link ProtectBootstrapError} when the bootstrap cannot be fetched, parsed or applied - and any other typed `FatalError` the login or fetch
+   *   surfaces. No partial client escapes a failure.
    */
   static async connect(opts: ConnectOptions): Promise<ProtectClient> {
 
@@ -323,10 +324,10 @@ export class ProtectClient implements AsyncDisposable {
 
     try {
 
-      // Stage 1: authenticate. A credential failure throws the fatal `ProtectAuthError`; a readiness answer or a rate limit at the controller root, read before the
-      // login, or a login answered with a status that is no verdict on the credentials (a readiness answer or a rate limit among them) the fatal
-      // `ProtectRequestError`; and an unreachable controller the recoverable `ProtectNetworkError` - each already
-      // typed, propagated as-is rather than wrapped, so the caller sees the precise cause.
+      // Stage 1: authenticate. A refused sign-in throws the fatal sign-in error carrying the controller's reason, `ProtectAuthError`, or `ProtectAuthorizationError`
+      // for an account that has no access to this console; a readiness answer or a rate limit at the controller root, read before the login, or a login answered
+      // with a status that is no verdict on the credentials (a readiness answer or a rate limit among them) the fatal `ProtectRequestError`; and an unreachable
+      // controller the recoverable `ProtectNetworkError` - each already typed, propagated as-is rather than wrapped, so the caller sees the precise cause.
       await auth.login({ host: authority, password: opts.password, username: opts.username }, (opts.signal !== undefined) ? { signal: opts.signal } : {});
 
       // Stage 2: fetch the initial bootstrap. Not a probe - the breaker is closed at connect time, and the initial fetch should respect the gate like any normal request.
