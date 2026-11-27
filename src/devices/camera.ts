@@ -255,7 +255,8 @@ export class Camera extends DeviceProjection<ProtectCameraConfig> {
    * - `"opus"` sends each chunk as exactly one raw Opus packet straight to the camera's RTP listener, so a source taken from an Ogg or WebM container is split into
    *   its packets first, and a chunk that is not one packet ends the send with {@link ProtectProtocolError}.
    *
-   * Every source paces itself in real time. The session's `samplingRate` is the rate the camera's talkback settings name, which the session reads from the controller
+   * A source faster than real time, such as a file, paces itself to the audio it carries, and a live source needs no pacing, its audio arriving as it is spoken.
+   * The session's `samplingRate` is the rate the camera's talkback settings name, which the session reads from the controller
    * once its negotiation has switched the camera to the codec asked for. A camera has one talkback mode, and the last caller sets it: the negotiation switches the
    * camera to the codec asked for and saves it, the library never switches it back, and any AAC talkback to the camera by anyone - this library, the Protect app,
    * another client - switches it back to AAC, which silently ends the playback of an Opus session still sending.

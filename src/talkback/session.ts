@@ -28,7 +28,9 @@
  * only active bound is a safety ceiling, `PROTECT_TALKBACK_MAX_BUFFERED_BYTES`: a real-time source keeps the socket buffer near zero and never approaches it, but a
  * non-real-time source fed faster than the wire drains would otherwise balloon the WebSocket's buffer, so crossing the ceiling rejects rather than buffering
  * unboundedly. It is a tripwire, not a timer. An RTP socket's send queue drains straight to the network and stays near zero however fast its source runs, so the
- * ceiling never catches an unpaced Opus source: an Opus source yields each packet no sooner than the audio before it has played.
+ * ceiling never catches an Opus source, and the library paces nothing: it sends each packet the moment its source yields it. A live talker's packets arrive as they
+ * are spoken, and the camera smooths the bunching a remote connection adds, while a source faster than real time, such as a file, paces itself to the audio it
+ * carries.
  *
  * **Write-only.** Nothing arrives inbound on any talkback channel - the controller accepts AAC and relays it to the camera speaker, and the camera's RTP listener plays
  * Opus, each with no acks or codec negotiation to drain - so `TalkbackSession` registers `open` / `close` / `error` but never attaches a `message` listener.
@@ -316,7 +318,8 @@ export class TalkbackSession implements AsyncDisposable {
    *
    * What a chunk holds is the codec's contract, and the library transcodes nothing. An AAC session passes its chunks through as bytes, in the ADTS stream the camera
    * plays at {@link TalkbackSession.samplingRate}, cut anywhere. An Opus session takes each chunk as exactly one raw Opus packet, the packet an Ogg or WebM container
-   * carries with the container removed, and refuses a chunk that is not one. Every source paces itself, yielding audio no faster than it plays.
+   * carries with the container removed, and refuses a chunk that is not one. A live source needs no pacing, its audio arriving as it is spoken, while a source
+   * faster than real time, such as a file, yields its audio no faster than it plays.
    *
    * Await one drain before starting the next. Nothing serializes concurrent calls, so overlapping drains interleave their audio on the shared socket.
    *

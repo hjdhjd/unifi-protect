@@ -231,7 +231,8 @@ export const PROTECT_LIVESTREAM_AUDIO_WAIT_MS = 3000;
  * channel. It is a tripwire, not active flow control - there is no timer, and the session's clock is never read on the write path. Sized generously (1 MiB is many
  * seconds of voice audio) so it never trips a legitimate real-time stream and fires only on a genuinely wedged socket or a misbehaving source. It guards the
  * WebSocket alone in practice: an Opus session's RTP socket hands each datagram straight to the network, so its send queue stays near zero however fast its source
- * runs, and an unpaced Opus source is never caught here. An Opus source must yield each packet no sooner than the packet before it has played.
+ * runs, and an Opus source faster than real time is never caught here, so such a source, a file among them, paces itself to the audio it carries. A live talker
+ * needs no pacing, its packets arriving as they are spoken.
  */
 export const PROTECT_TALKBACK_MAX_BUFFERED_BYTES = 1048576;
 
