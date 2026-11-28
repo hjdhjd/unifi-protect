@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## 5.7.1 (2026-11-28)
+  * Improvement: clearer sign-in errors. A refused sign-in now tells you why - a wrong password, a locked account, multi-factor authentication, or a console with no internet, for example - and the error's `signInReason` gives you UniFi OS's own code and message.
+  * Improvement: accounts without access to the console now raise `ProtectAuthorizationError` when they sign in, so you can tell them apart from a wrong password.
+  * Improvement: stricter `chime.playSpeaker()` options. Pass `volume` and `repeatTimes` together, with or without `ringtoneId`, or none of the three - TypeScript now catches any other combination, which the controller would refuse anyway, and so does `ufp chime play-speaker`.
+  * Housekeeping.
+
 ## 5.7.0 (2026-11-27)
   * New feature: Opus talkback. `camera.talkback({ audio: "opus" })` sends your Opus audio straight to the camera - send it a packet at a time, in real time - and the session's `samplingRate` tells you the rate the camera plays at, for AAC too.
   * New feature: `ufp camera talkback` gains `--audio opus`, for Ogg Opus files and pipes.
