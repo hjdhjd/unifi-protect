@@ -11,8 +11,9 @@ returns a non-2xx status, `"parse"` when the body cannot be decoded, `"apply"` w
 diagnostics surface can report the precise point of failure rather than a generic "connect failed." A login or reachability failure is not wrapped here: a
 transport-level failure reaching the endpoint propagates as its own typed error
 (`ProtectNetworkError`, `ProtectTimeoutError`, `ProtectThrottledError`, `ProtectAbortedError`), and a login failure as `ProtectAuthError` when the controller
-rejected the sign-in or as `ProtectRequestError` when it answered with a status that is no verdict on the credentials (a readiness answer in the transport's
-retried set, a rate limit, a 3xx, or a 5xx outside the retried set).
+refused the sign-in, or `ProtectAuthorizationError` when it refused an account that has no access to this console, each carrying the controller's reason, or as
+`ProtectRequestError` when it answered with a status that is no verdict on the credentials (a readiness answer in the transport's retried set, a rate limit, a
+3xx, or a 5xx outside the retried set).
 
 ## Extends
 

@@ -97,7 +97,8 @@ the source's cleanup (its `return()`) is requested and not awaited, so the rejec
 
 What a chunk holds is the codec's contract, and the library transcodes nothing. An AAC session passes its chunks through as bytes, in the ADTS stream the camera
 plays at [TalkbackSession.samplingRate](#samplingrate), cut anywhere. An Opus session takes each chunk as exactly one raw Opus packet, the packet an Ogg or WebM container
-carries with the container removed, and refuses a chunk that is not one. Every source paces itself, yielding audio no faster than it plays.
+carries with the container removed, and refuses a chunk that is not one. A live source needs no pacing, its audio arriving as it is spoken, while a source
+faster than real time, such as a file, yields its audio no faster than it plays.
 
 Await one drain before starting the next. Nothing serializes concurrent calls, so overlapping drains interleave their audio on the shared socket.
 

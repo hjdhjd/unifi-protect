@@ -12,9 +12,10 @@ function isControllerRefusal(error): boolean;
 
 Whether a failure is the controller refusing in a way that asking again sooner cannot change: a refused identity or privilege, as [isSignInRefusal](isSignInRefusal.md) reads
 one, or a refused request rate, the HTTP 429 the transport classifies as a [ProtectRequestError](../classes/ProtectRequestError.md). In each the controller answered, and its answer stands
-until a person corrects the credentials or the privilege, or the controller lifts its limit, so a caller retrying a connection waits for any of them on the slower
-`PROTECT_RECOVERY_REFUSAL_SCHEDULE_MS` rather than at the pace it keeps for a controller it cannot reach. The library's own recovery chooses its schedule by this
-reading, so a connect retry that branches on it walks that schedule for exactly the failures recovery walks it for.
+until a person corrects the credentials or the privilege, the console's condition that kept it from checking a sign-in clears, or the controller lifts its
+limit, so a caller retrying a connection waits for any of them on the slower `PROTECT_RECOVERY_REFUSAL_SCHEDULE_MS` rather than at the pace it keeps for a
+controller it cannot reach. The library's own recovery chooses its schedule by this reading, so a connect retry that branches on it walks that schedule for
+exactly the failures recovery walks it for.
 
 It pairs with [isSignInRefusal](isSignInRefusal.md), the narrower reading: this one chooses the schedule, and that one chooses how a loss is announced, because a refused
 sign-in waits on a person to correct the credentials while a rate limit is the controller asking to be asked less often.

@@ -673,9 +673,10 @@ A fully-ready client.
 
 #### Throws
 
-[ProtectConfigurationError](ProtectConfigurationError.md) when no URL can carry the controller address, [ProtectAuthError](ProtectAuthError.md) on bad credentials, [ProtectNetworkError](ProtectNetworkError.md)
-  when the controller is unreachable, [ProtectBootstrapError](ProtectBootstrapError.md) when the bootstrap cannot be fetched, parsed or applied - and any other typed `FatalError` the
-  login or fetch surfaces. No partial client escapes a failure.
+[ProtectConfigurationError](ProtectConfigurationError.md) when no URL can carry the controller address, [ProtectAuthError](ProtectAuthError.md) when the controller refuses the sign-in,
+  [ProtectAuthorizationError](ProtectAuthorizationError.md) when it refuses an account that has no access to this console, [ProtectNetworkError](ProtectNetworkError.md) when the controller is
+  unreachable, [ProtectBootstrapError](ProtectBootstrapError.md) when the bootstrap cannot be fetched, parsed or applied - and any other typed `FatalError` the login or fetch
+  surfaces. No partial client escapes a failure.
 
 ***
 
