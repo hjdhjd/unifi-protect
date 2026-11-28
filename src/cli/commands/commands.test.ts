@@ -2326,6 +2326,38 @@ describe("chime play-speaker", () => {
     assert.deepEqual(Object.keys(calls.playSpeakers[0]?.opts ?? {}), ["signal"]);
   });
 
+  test("--volume with --repeat sends the playback with no ringtone, leaving the controller its first built-in ringtone", async () => {
+
+    const { calls, client } = makeFakeClient({ chimes: [{ id: "ch1", name: "Hallway" }] });
+    const { ctx } = makeCommandContext({ args: [ "Hallway", "--volume", "80", "--repeat", "2" ], client });
+
+    await chimePlaySpeaker.run(ctx);
+
+    // An absent --ringtone leaves its key out rather than sending it as undefined, so the payload carries the playback alone.
+    assert.deepEqual(Object.keys(calls.playSpeakers[0]?.opts ?? {}), [ "repeatTimes", "signal", "volume" ]);
+  });
+
+  // Each flag combination the controller refuses is a usage error. The chime exists, so a run that got past the check would play and be recorded.
+  const refused: [ string, string[] ][] = [
+
+    [ "--ringtone alone", [ "--ringtone", "abc" ] ],
+    [ "--volume alone", [ "--volume", "80" ] ],
+    [ "--repeat alone", [ "--repeat", "2" ] ],
+    [ "--ringtone with --volume", [ "--ringtone", "abc", "--volume", "80" ] ]
+  ];
+
+  for(const [ name, flags ] of refused) {
+
+    test(name + " is a usage error that plays nothing", async () => {
+
+      const { calls, client } = makeFakeClient({ chimes: [{ id: "ch1", name: "Hallway" }] });
+      const { ctx } = makeCommandContext({ args: [ "Hallway", ...flags ], client });
+
+      await assert.rejects(chimePlaySpeaker.run(ctx), { constructor: CliError, exitCode: 2, message: /--volume and --repeat together/ });
+      assert.deepEqual(calls.playSpeakers, []);
+    });
+  }
+
   test("a missing chime target is a usage error", async () => {
 
     const { client } = makeFakeClient();

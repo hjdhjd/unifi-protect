@@ -17,6 +17,7 @@ import { Light } from "./light.ts";
 import { LivestreamPool } from "../livestream/pool.ts";
 import type { MockTransport } from "../transport/mock-controller.helpers.ts";
 import { Nvr } from "./nvr.ts";
+import type { PlaySpeakerOptions } from "./chime.ts";
 import type { ProtectNvrBootstrap } from "../types/index.ts";
 import { Relay } from "./relay.ts";
 import type { StateStore } from "../state/store.ts";
@@ -617,16 +618,44 @@ describe("device projections", () => {
       assert.deepEqual(JSON.parse(body ?? ""), { repeatTimes: 2, ringtoneId: "tone-7", volume: 80 });
     });
 
-    test("playSpeaker surfaces a controller rejection of an unknown ringtone as a typed error", async () => {
+    test("playSpeaker surfaces the controller's refusal of an out-of-range volume as a typed error", async () => {
 
-      // The library does not validate the ringtoneId against the controller's ringtone list - the controller is the single source of truth, and a rejection classifies
-      // through the same ensureOk path as any other command.
+      // The library imposes no range on the playback values - the controller is the single source of truth and refuses a volume outside 0-100, and that refusal
+      // classifies through the same ensureOk path as any other command.
       const { ctx, mock } = deviceFixture(makeBootstrap({ chimes: [makeChime({ id: "ch1" })] }));
       const chime = new Chime(ctx, "ch1");
 
-      mock.pool.intercept({ method: "POST", path: "/proxy/protect/api/chimes/ch1/play-speaker" }).reply(400, "unknown ringtone");
+      mock.pool.intercept({ method: "POST", path: "/proxy/protect/api/chimes/ch1/play-speaker" }).reply(400, "");
 
-      await assert.rejects(chime.playSpeaker({ ringtoneId: "does-not-exist" }), ProtectRequestError);
+      await assert.rejects(chime.playSpeaker({ repeatTimes: 1, volume: 150 }), ProtectRequestError);
+    });
+
+    test("PlaySpeakerOptions admits an empty playback or volume with repeatTimes, and no other combination", () => {
+
+      // Type-level only: the controller refuses a non-empty payload that lacks either `volume` or `repeatTimes`, and the options type holds that rule at compile time,
+      // so nothing here runs a request. The leading underscore on each binding marks it compile-time-only, and each refused shape carries a `@ts-expect-error` that
+      // `npm run typecheck` reports as unused the moment the type admits that shape, so the typecheck rather than the runner holds the contract.
+      const { signal } = new AbortController();
+
+      const _empty: PlaySpeakerOptions = {};
+      const _signalAlone: PlaySpeakerOptions = { signal };
+      const _playback: PlaySpeakerOptions = { repeatTimes: 2, volume: 80 };
+      const _everyField: PlaySpeakerOptions = { repeatTimes: 2, ringtoneId: "tone-7", signal, volume: 80 };
+
+      // @ts-expect-error - a ringtone alone carries neither the volume nor the repeat count the controller needs beside it.
+      const _ringtoneAlone: PlaySpeakerOptions = { ringtoneId: "tone-7" };
+
+      // @ts-expect-error - a volume alone carries no repeat count.
+      const _volumeAlone: PlaySpeakerOptions = { volume: 80 };
+
+      // @ts-expect-error - a repeat count alone carries no volume.
+      const _repeatAlone: PlaySpeakerOptions = { repeatTimes: 2 };
+
+      // @ts-expect-error - a ringtone with a volume carries no repeat count.
+      const _ringtoneWithVolume: PlaySpeakerOptions = { ringtoneId: "tone-7", volume: 80 };
+
+      // @ts-expect-error - a ringtone with a repeat count carries no volume.
+      const _ringtoneWithRepeat: PlaySpeakerOptions = { repeatTimes: 2, ringtoneId: "tone-7" };
     });
 
     test("playBuzzer posts to the play-buzzer endpoint", async () => {

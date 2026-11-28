@@ -191,13 +191,13 @@ playSpeaker(opts?): Promise<void>;
 ```
 
 Play a ringtone through the chime's speaker. Write-through: the command is issued and the method returns; it does not fold any response into the store. With no
-options the controller plays the chime's default assigned ringtone; supply [PlaySpeakerOptions](PlaySpeakerOptions.md) to select a specific ringtone or override its playback.
+options the controller plays the chime's first built-in ringtone at the chime's own volume and repeat count; supply [PlaySpeakerOptions](../type-aliases/PlaySpeakerOptions.md) to set the playback.
 
 #### Parameters
 
 | Parameter | Type | Description |
 | ------ | ------ | ------ |
-| `opts?` | [`PlaySpeakerOptions`](PlaySpeakerOptions.md) | The ringtone selection and playback overrides, plus an optional abort signal. All fields are optional. |
+| `opts?` | [`PlaySpeakerOptions`](../type-aliases/PlaySpeakerOptions.md) | The ringtone selection and playback settings, plus an optional abort signal, in a shape [PlaySpeakerOptions](../type-aliases/PlaySpeakerOptions.md) admits: no playback field, or `volume` and `repeatTimes` together. |
 
 #### Returns
 
@@ -205,8 +205,8 @@ options the controller plays the chime's default assigned ringtone; supply [Play
 
 #### Throws
 
-The classified `FatalError` on a non-2xx (e.g., [ProtectRequestError](../classes/ProtectRequestError.md) when the controller rejects an unknown `ringtoneId`), or a transport-level
-  `ProtectError` on failure.
+The classified `FatalError` on a non-2xx (e.g., [ProtectRequestError](../classes/ProtectRequestError.md) when the controller refuses a playback value, or a combination of fields a
+  JavaScript caller sends that the type does not admit), or a transport-level `ProtectError` on failure.
 
 ***
 
