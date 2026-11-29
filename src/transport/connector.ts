@@ -158,7 +158,8 @@ export function createOwnedConnector(options: OwnedConnectorOptions): OwnedConne
 
         /* A successful connect clears the connection record, and from here the socket's own errors set it. The listener goes on in this callback, ahead of every
          * listener undici adds once the callback hands it the socket, so the record is in place before a request rejects or a WebSocket event fires. It records on
-         * `error` rather than reading the socket's error at `close`, because a TLS error after the handshake leaves the socket open, so no `close` follows it.
+         * `error` rather than reading the socket's error at `close`, because a TLS error after the handshake never reaches the close: the socket raises it without
+         * closing itself, and the transport closes it afterward with a bare destroy, so the close reports no error at all.
          */
         if(error === null) {
 
