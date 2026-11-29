@@ -568,7 +568,7 @@ export function *causeChain(error: unknown): Generator<unknown, void, undefined>
  *
  * The library takes no runtime dependency on homebridge-plugin-utils, so the rule its `formatErrorMessage` states is implemented here as well. A differential test
  * feeds a table of error shapes through both and asserts equal output, which is what keeps the two of them one rule. Every place the library renders an error for
- * a person reads this, so a consumer reading a connection transition's reason sees the words the lost line logged.
+ * a person reads this, so a consumer reading a connection transition's reason sees the words the debug line beside the lost line logged.
  *
  * @param error - The thrown value. Typed `unknown` because catch bindings, event handlers, and rejected promises all deliver untyped values.
  *

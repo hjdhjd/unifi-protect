@@ -1110,7 +1110,7 @@ describe("Transport", () => {
       await assert.rejects(transport.send(url(host, "/f")), { constructor: ProtectThrottledError, cooldownMs: 1000 });
     });
 
-    test("logs the trip at warning level and the recovery at info level", async () => {
+    test("logs the trip and the recovery at debug level", async () => {
 
       const log = capturingLog();
       const { clock, host, pool, transport } = makeMockTransport({ log });
@@ -1120,14 +1120,15 @@ describe("Transport", () => {
 
       await sendFailures(transport, url(host, "/f"), PROTECT_API_ERROR_LIMIT);
 
-      // The breaker heals itself once its cooldown elapses and a probe gets through, so its one trip line is a warning.
-      assert.deepEqual(log.entries.filter((entry) => entry.message.includes("Throttling")).map(({ level }) => level), ["warn"],
-        "the trip should log once, at warning level");
+      // The breaker's verdict reaches every consumer on the throttle events and channels, and each consumer announces it in its own words, so its one trip line is
+      // at debug.
+      assert.deepEqual(log.entries.filter((entry) => entry.message.includes("Throttling")).map(({ level }) => level), ["debug"],
+        "the trip should log once, at debug level");
 
       clock.advance(COOLDOWN_MS);
       await transport.send(url(host, "/f"));
 
-      assert.ok(log.entries.some((entry) => (entry.level === "info") && entry.message.includes("Resumed")), "the recovery should log at info level");
+      assert.ok(log.entries.some((entry) => (entry.level === "debug") && entry.message.includes("Resumed")), "the recovery should log at debug level");
     });
 
     test("a request its caller cancels neither counts toward the breaker nor resets it", async () => {

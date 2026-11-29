@@ -24,15 +24,16 @@
  * **Coupling is narrow and inverted.** The transport dependency is the structural {@link ThrottleSource} (exactly `isThrottled` plus the two throttle rails), not the
  * concrete class; the store is read only through its public `observe`/`snapshot`; every other I/O is an injected dependency wired at the composition root (the
  * events-stream factory, the packet sink, `reBootstrap`, `verify`). The monitor imports no live object from below: its value imports from the transport are the
- * pure failure classifier and the connection-fault level table it levels the lost line by, code that holds no connection, no timer and no state.
+ * pure failure classifier the lost line names its cause by, the connection-fault level table it levels that line by, and the sign-in refusal vocabulary it words
+ * a refused sign-in from, code that holds no connection, no timer and no state.
  *
  * @module ConnectionMonitor
  */
 import type { ConnectionRebootDetectedPayload, EventsReconnectingPayload } from "../shared/diagnostics.ts";
 import { PROTECT_REBOOT_ANTICIPATION_WINDOW_MS, PROTECT_REBOOT_DETECTION_THRESHOLD, PROTECT_RECOVERY_BACKOFF_KNOWN_MS, PROTECT_RECOVERY_BACKOFF_UNKNOWN_MS,
   PROTECT_RECOVERY_REFUSAL_SCHEDULE_MS, PROTECT_RECOVERY_STEADY_INTERVAL_MS } from "../shared/settings.ts";
-import { ProtectAbortedError, ProtectError, ProtectNetworkError, ProtectRequestError, formatErrorChain, isControllerRefusal, isSignInRefusal,
-  unwrapBootstrapError } from "../shared/errors.ts";
+import { ProtectAbortedError, ProtectAuthError, ProtectAuthorizationError, ProtectError, ProtectNetworkError, ProtectRequestError, ProtectStallError,
+  ProtectTimeoutError, causeChain, formatErrorChain, isControllerRefusal, isSignInRefusal, unwrapBootstrapError } from "../shared/errors.ts";
 import { millisecondsSince, wallClock } from "../shared/clock.ts";
 import type { Clock } from "../shared/clock.ts";
 import { EventBus } from "../shared/event-bus.ts";
@@ -46,6 +47,7 @@ import { channels } from "../shared/diagnostics.ts";
 import { classifyTransportError } from "../transport/failure.ts";
 import { connectionFaultLevel } from "../transport/connection-fault.ts";
 import { noopLog } from "../shared/logging.ts";
+import { readSignInRefusal } from "../transport/sign-in-refusal.ts";
 import { selectControllerUpSince } from "../state/selectors.ts";
 
 // The recovery sub-state the monitor maintains internally. `state` exposes this widened with the derived `throttled` value (see ConnectionState), so the throttle verdict
@@ -114,24 +116,21 @@ function recoveryHint(fault: ProtectError | null, options: { now: number }): num
 }
 
 // The class a lost connection is announced as, chosen by what clears the loss: the controller stops refusing the sign-in, it stops limiting the request rate, a
-// person fixes the certificate or the address, or the fault heals itself. Each class carries its own sentence and level, and an episode announces its loss again
-// whenever the class changes.
+// person fixes the certificate or the address, or the fault heals itself. Each class carries its own level, the lost line's sentence names the cause within it, and
+// an episode announces its loss again whenever the class changes.
 /** @internal */
 type LossClass = "mustFix" | "rateLimited" | "refused" | "selfHealing";
 
-/* The lost line for each class. A refused sign-in and a fault a person must fix log at error, because nothing changes until someone acts. A rate limit, the
- * controller asking to be asked less often, and a fault that heals itself log at warning, which is the floor, because a lost connection always matters to a user
- * even when recovery will clear it.
+/* The lost line's level for each class. A refused sign-in and a fault a person must fix log at error, because nothing changes until someone acts. A rate limit,
+ * the controller asking to be asked less often, and a fault that heals itself log at warning, which is the floor, because a lost connection always matters to a
+ * user even when recovery will clear it.
  */
-const LOSS_ANNOUNCEMENTS: Readonly<Record<LossClass, { readonly level: "error" | "warn"; readonly sentence: string }>> = {
+const LOSS_LEVELS: Readonly<Record<LossClass, "error" | "warn">> = {
 
-  mustFix: { level: "error",
-    sentence: "The UniFi Protect controller cannot be reached until its certificate or its address is fixed; the connection is lost and recovery is polling." },
-  rateLimited: { level: "warn",
-    sentence: "The UniFi Protect controller is rate limiting requests; the connection is lost and recovery is retrying on the slower refusal schedule." },
-  refused: { level: "error",
-    sentence: "The UniFi Protect controller is refusing the sign-in; the connection is lost and recovery is retrying on the slower refusal schedule." },
-  selfHealing: { level: "warn", sentence: "The UniFi Protect controller appears unreachable; the connection is lost and recovery is polling." }
+  mustFix: "error",
+  rateLimited: "warn",
+  refused: "error",
+  selfHealing: "warn"
 };
 
 /* The class a loss is announced as. The refusals are read first, above the level table, which reads a refused sign-in and a rate limit alike as a codeless failure
@@ -157,6 +156,63 @@ function lossClassOf(reason: ProtectError): LossClass {
   return (connectionFaultLevel(classifyTransportError(reason), { open: false }) === "error") ? "mustFix" : "selfHealing";
 }
 
+/* The lost line's sentence: what happened, in plain words, and what recovery does next, chosen by the fault's cause within the class it is announced as, so the
+ * wording adds no announcement edge. A refused sign-in is named in its refusal's own clause, as the sign-in refusal vocabulary reads the code the error carries,
+ * and a rate limit has a sentence of its own. Every other fault is read by its transport classification and by the bootstrap wrapper's rule, in this order: a
+ * certificate nothing trusts; an address that does not resolve, whichever class its code puts it in, named by the host name the resolver's error carries where
+ * one does; an answer with an HTTP error status; a connection attempt that timed out; a reply that did not arrive in time; and any other failure.
+ */
+function lostSentence(reason: ProtectError, lossClass: LossClass): string {
+
+  if(lossClass === "refused") {
+
+    const answer = unwrapBootstrapError(reason);
+    const { clause, remedy } = readSignInRefusal(((answer instanceof ProtectAuthError) || (answer instanceof ProtectAuthorizationError)) ?
+      answer.signInReason?.code : undefined);
+
+    return "Unable to sign in to the UniFi Protect controller: " + clause + "." + ((remedy !== undefined) ? (" " + remedy) : "") + " Retrying periodically.";
+  }
+
+  if(lossClass === "rateLimited") {
+
+    return "The UniFi Protect controller is limiting requests. Retrying more slowly until it allows them again.";
+  }
+
+  const failure = classifyTransportError(reason);
+
+  if(failure.kind === "certificate") {
+
+    return "Unable to connect to the UniFi Protect controller: its certificate could not be verified. Retrying periodically.";
+  }
+
+  if(failure.kind === "dns") {
+
+    // The platform's resolver error carries the name it could not resolve, so the first link of the chain that carries a host name is the resolver's own.
+    const hostname = causeChain(reason).find((link): link is { hostname: string } => (typeof link === "object") && (link !== null) && ("hostname" in link) &&
+      (typeof link.hostname === "string"))?.hostname;
+
+    return "Unable to reach the UniFi Protect controller: its address" + ((hostname !== undefined) ? (" (" + hostname + ")") : "") +
+      " could not be found. Retrying until it responds.";
+  }
+
+  if(unwrapBootstrapError(reason) instanceof ProtectRequestError) {
+
+    return "Unable to connect to the UniFi Protect controller: it answered with an error. Retrying until it recovers.";
+  }
+
+  if(failure.kind === "connect-timeout") {
+
+    return "Unable to reach the UniFi Protect controller: the connection timed out. Retrying until it responds.";
+  }
+
+  if(failure.kind === "timeout") {
+
+    return "Unable to reach the UniFi Protect controller: it did not respond in time. Retrying until it responds.";
+  }
+
+  return "Unable to reach the UniFi Protect controller: a network error occurred. Retrying until it responds.";
+}
+
 /**
  * The connection's observable state. `healthy` is steady operation; `degraded` means a fault was detected and reachability is being probed; `reconnecting` means the
  * controller is reachable and the monitor is re-bootstrapping and relaunching the events stream; `lost` means the controller is unreachable, is refusing the
@@ -170,7 +226,8 @@ export type ConnectionState = RecoveryPhase | "throttled";
 /**
  * One edge of the connection-state machine, yielded by {@link ConnectionMonitor.observe} and carried on the `stateChanged` event. `reason` is present when a typed fault
  * (a stall, a failed liveness probe) drove the edge, and it holds that failure's whole cause chain as {@link formatErrorChain} renders it, so the controller's own
- * diagnosis reaches a consumer rather than the wrapper's sentence alone: the edge into `lost` renders its fault exactly as the lost line logs it.
+ * diagnosis reaches a consumer rather than the wrapper's sentence alone: the edge into `lost` renders its fault exactly as the debug line beside the lost line
+ * logs it.
  *
  * @category Client
  */
@@ -651,9 +708,9 @@ export class ConnectionMonitor {
   /* Conclude the connection is lost, recording the fault and the class it is announced as, which also marks the episode so a later return to healthy fires
    * controllerRecovered. One rule announces the loss, in the lost line and on controllerLost alike: the episode's first loss, and each turn of its class among a
    * refused sign-in, a rate limit, a fault a person must fix and a fault that heals itself, never a failed attempt that leaves its class unchanged - including one
-   * that answered the probe and passed through reconnecting before it failed. The one derivation of the class chooses the line's sentence and its level, while the
-   * recovery schedule keeps its own refusal-or-not reading of the same fault, so a refused sign-in turning into a rate limit is announced again on the rung it
-   * stood on.
+   * that answered the probe and passed through reconnecting before it failed. The one derivation of the class chooses the line's level and frames its sentence,
+   * which names the cause within that class, while the recovery schedule keeps its own refusal-or-not reading of the same fault, so a refused sign-in turning into
+   * a rate limit is announced again on the rung it stood on. The line carries no context, and the fault's whole chain logs beside it at debug.
    */
   #enterLost(reason: ProtectError): void {
 
@@ -667,9 +724,8 @@ export class ConnectionMonitor {
 
     if(announce) {
 
-      const { level, sentence } = LOSS_ANNOUNCEMENTS[announced];
-
-      this.#log[level](sentence, { reason: formatErrorChain(reason) });
+      this.#log[LOSS_LEVELS[announced]](lostSentence(reason, announced));
+      this.#log.debug("Lost the connection to the UniFi Protect controller.", { reason: formatErrorChain(reason) });
       this.#bus.emit("controllerLost", reason);
     }
   }
@@ -897,7 +953,7 @@ export class ConnectionMonitor {
   // Recovery completed. Clear the fault and end the episode, its loss cleared and its track reset before the edge recovery completes on, so isLost and isRebooting read
   // false on it, return to healthy, which reads as throttled while the breaker is open, and announce recovery only if the episode had reached `lost` (a transient stall
   // that re-bootstrapped without the controller ever going unreachable does not warrant a controllerRecovered). The non-lost path still logs a quieter stream-level
-  // confirmation in the `else` so a transient relaunch that announced "Reconnecting..." still has a visible resolution.
+  // confirmation in the `else` so a transient relaunch whose warning announced the reconnect still has a visible resolution.
   #onRecovered(): void {
 
     const recovered = this.#announcedLoss !== null;
@@ -913,17 +969,30 @@ export class ConnectionMonitor {
       this.#bus.emit("controllerRecovered");
     } else {
 
-      // A transient relaunch that recovered before the controller was ever declared unreachable still announced "Reconnecting..." when the relaunch began, so confirm it
-      // returned. This is the stream-level past-tense complement of #publishReconnecting's line; the louder controller-level "Recovered the connection" above already
-      // covers the genuine-loss case, so the branches are mutually exclusive and each recovery logs exactly one success line.
+      // A transient relaunch that recovered before the controller was ever declared unreachable warned that the events stream timed out or was interrupted when the
+      // relaunch began, so confirm it returned. This is the stream-level past-tense complement of #publishReconnecting's warning; the louder controller-level
+      // "Recovered the connection" above already covers the genuine-loss case, so the branches are mutually exclusive and each recovery logs exactly one success line.
       this.#log.info("Reconnected the UniFi Protect realtime events stream.");
     }
   }
 
-  // Announce the relaunch on the diagnostics channel. Published here (not by the events stream, which does not reconnect) per the channel's contract.
+  /* Announce the relaunch in the log and on the diagnostics channel. The channel publishes here rather than from the events stream, which does not reconnect, per
+   * its contract. A relaunch while the controller still answers and no loss has been announced is one warning, naming a timeout for a stream that timed out or went
+   * silent and an interruption for any other fault, so a stream drop logs one line. Inside an episode that has announced a loss the line logs at debug, because the
+   * lost and recovered lines already tell that story.
+   */
   #publishReconnecting(): void {
 
-    this.#log.info("Reconnecting the UniFi Protect realtime events stream.");
+    if(this.#announcedLoss !== null) {
+
+      this.#log.debug("Reconnecting the UniFi Protect realtime events stream.");
+    } else if((this.#lastFault instanceof ProtectTimeoutError) || (this.#lastFault instanceof ProtectStallError)) {
+
+      this.#log.warn("The UniFi Protect realtime events stream timed out. Reconnecting.");
+    } else {
+
+      this.#log.warn("The UniFi Protect realtime events stream was interrupted. Reconnecting.");
+    }
 
     if(channels.eventsReconnecting.hasSubscribers) {
 

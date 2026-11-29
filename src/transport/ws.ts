@@ -186,14 +186,14 @@ function classifySocketFailure(failure: TransportFailure, { elapsed, failed, hos
 
 /**
  * The line a socket logs for a fault, built where the fault was classified: the logger method it logs through, at the level the family's connection-fault table
- * answered, its sentence and its structured context.
+ * answered or at debug where the socket's owner announces the fault itself, its sentence and its structured context.
  *
  * @category Transport
  */
 export interface SocketFaultLine {
 
   readonly context: Record<string, unknown>;
-  readonly level: "error" | "warn";
+  readonly level: "debug" | "error" | "warn";
   readonly message: string;
 }
 

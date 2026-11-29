@@ -690,7 +690,7 @@ describe("EventStream", () => {
 
   describe("silence watchdog", () => {
 
-    test("a channel silent beyond the threshold emits ProtectStallError, logs one warning and tears down", async () => {
+    test("a channel silent beyond the threshold emits ProtectStallError, logs one debug line and tears down", async () => {
 
       const clock = new TestClock();
       const log = capturingLog();
@@ -717,8 +717,9 @@ describe("EventStream", () => {
       assert.equal(first(closed)[0].code, 1006);
       assert.equal(ws.closeRequested, true);
 
-      // Recovery heals a stall, so its one line is a warning, and the teardown detached the socket's error listener, so no socket line joins it.
-      assert.deepEqual(log.entries.filter((entry) => entry.message.includes(WENT_SILENT)).map(({ level }) => level), ["warn"], "the stall logs one warning");
+      // The connection monitor announces the drop, so the stall's one line is at debug, and the teardown detached the socket's error listener, so no socket line
+      // joins it.
+      assert.deepEqual(log.entries.filter((entry) => entry.message.includes(WENT_SILENT)).map(({ level }) => level), ["debug"], "the stall logs one debug line");
       assert.deepEqual(reportedLines(log), [], "and no socket line beside it");
     });
 
@@ -1002,7 +1003,7 @@ describe("EventStream", () => {
 
     test("a logger that throws on an open socket's fault line throws only after the rail heard the fault", async () => {
 
-      const log: ProtectLogging = { ...silentLog(), warn: (message: string): void => {
+      const log: ProtectLogging = { ...silentLog(), debug: (message: string): void => {
 
         if(message === REPORTED) {
 
@@ -1292,14 +1293,14 @@ describe("EventStream", () => {
       await stream.close();
     });
 
-    test("a logger that throws on an open stream's stall warning leaves the connection released, with the stall on the rail", async () => {
+    test("a logger that throws on an open stream's stall line leaves the connection released, with the stall on the rail", async () => {
 
       await using peer = await createLoopbackWebSocketPeer();
       using announced = announcedSockets();
 
       let threw = false;
       const clock = new TestClock();
-      const log: ProtectLogging = { ...silentLog(), warn: (message: string): void => {
+      const log: ProtectLogging = { ...silentLog(), debug: (message: string): void => {
 
         if(message.includes(WENT_SILENT)) {
 
@@ -1477,7 +1478,7 @@ describe("EventStream", () => {
     /* The ways an open socket's connection ends, each over the owned connector, because undici's WebSocket reports every one of them as the same empty `TypeError`
      * and only the connector's record of the established connection tells them apart. A fake socket has no connector, so none of these is reachable over one.
      */
-    test("a peer's reset of an open stream logs one warning naming ECONNRESET and puts that reset on the rail", async () => {
+    test("a peer's reset of an open stream logs one debug line naming ECONNRESET and puts that reset on the rail", async () => {
 
       await using peer = await createLoopbackWebSocketPeer();
       const log = capturingLog();
@@ -1495,7 +1496,7 @@ describe("EventStream", () => {
 
       assert.ok(failure instanceof ProtectNetworkError, "a reset is a reachability failure");
       assert.equal(failure.code, "ECONNRESET", "carrying the reset its own socket raised rather than the event's empty error");
-      assert.deepEqual(reportedLines(log).map(({ level }) => level), ["warn"], "a reset heals itself, so its one line is a warning");
+      assert.deepEqual(reportedLines(log).map(({ level }) => level), ["debug"], "the connection monitor announces the drop, so its one line is at debug");
       assert.ok(Object.is((present(line, "the socket's line").args[0] as { error: unknown }).error, failure.cause), "and the line names the fault the rail carries");
 
       await stream.close();
@@ -1524,7 +1525,7 @@ describe("EventStream", () => {
       await stream.close();
     });
 
-    test("an ETIMEDOUT the open stream's socket raises logs one warning", async (t) => {
+    test("an ETIMEDOUT the open stream's socket raises logs one debug line", async (t) => {
 
       await using peer = await createLoopbackWebSocketPeer();
 
@@ -1557,7 +1558,7 @@ describe("EventStream", () => {
 
       assert.ok(failure instanceof ProtectNetworkError, "a peer that stopped answering is out of reach");
       assert.equal(failure.code, "ETIMEDOUT");
-      assert.deepEqual(reportedLines(log).map(({ level }) => level), ["warn"], "an unreachable peer heals itself, so its one line is a warning");
+      assert.deepEqual(reportedLines(log).map(({ level }) => level), ["debug"], "the connection monitor announces the drop, so its one line is at debug");
 
       await stream.close();
     });

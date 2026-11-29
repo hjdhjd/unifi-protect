@@ -780,7 +780,7 @@ export class Transport implements AsyncDisposable {
 
         this.#throttledSince = null;
 
-        this.#log.info("Resumed communication with the UniFi Protect controller, and the throttle breaker has closed.");
+        this.#log.debug("Resumed communication with the UniFi Protect controller and stopped throttling requests.");
 
         this.#bus.emit("throttleExited");
 
@@ -804,12 +804,13 @@ export class Transport implements AsyncDisposable {
       return;
     }
 
-    // The trip logs at warning, because the breaker heals itself: its cooldown elapses and the next probe closes it once the controller answers.
+    // The trip logs at debug, as the close above does, because the breaker's verdict reaches every consumer on the throttle events and channels, and each consumer
+    // announces it to its own users in its own words.
     if(this.#consecutiveFailures >= PROTECT_API_ERROR_LIMIT) {
 
       this.#throttledSince = this.#clock.monotonic();
 
-      this.#log.warn("Throttling requests to the UniFi Protect controller after repeated failures.",
+      this.#log.debug("Throttling requests to the UniFi Protect controller after repeated failures.",
         { consecutiveFailures: this.#consecutiveFailures, cooldownMs: COOLDOWN_MS, errorLimit: PROTECT_API_ERROR_LIMIT });
 
       this.#bus.emit("throttleEntered");

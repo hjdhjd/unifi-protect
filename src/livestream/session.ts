@@ -966,7 +966,7 @@ export class LivestreamSession implements AsyncDisposable {
    * intake, which decodes every complete frame it holds and carries a partial tail to the next message.
    *
    * A proxied session asking for Opus sends its play command as its first binary message arrives, ahead of that message's decode, and a send that fails ends the
-   * session before the message is decoded. The intake's work runs in one `try`: its refusal ends the session as a fault with one warning, carried as the
+   * session before the message is decoded. The intake's work runs in one `try`: its refusal ends the session as a fault with one debug line, carried as the
    * teardown's line so a refusal after the session has closed logs nothing, and a throw that is not a ProtectError is wrapped as a ProtectProtocolError carrying it.
    */
   #onMessage(data: unknown): void {
@@ -994,7 +994,7 @@ export class LivestreamSession implements AsyncDisposable {
 
       const failure = (error instanceof ProtectError) ? error : new ProtectProtocolError(UNREADABLE_MEDIA, { cause: error });
 
-      this.#shutdown({ error: failure, kind: "fault", line: { context: { error: failure }, level: "warn", message: UNREADABLE_MEDIA },
+      this.#shutdown({ error: failure, kind: "fault", line: { context: { error: failure }, level: "debug", message: UNREADABLE_MEDIA },
         reason: "the livestream sent media the library could not read" });
     }
   }

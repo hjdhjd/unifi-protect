@@ -4,6 +4,7 @@
  */
 import { ProtectAuthError, ProtectAuthorizationError } from "../shared/errors.ts";
 import type { ProtectResponse, Transport } from "./http.ts";
+import { SIGN_IN_FAILED_REMEDY, readSignInRefusal } from "./sign-in-refusal.ts";
 import { isTransientStatus, responseOk } from "./http.ts";
 import type { AuthReloginPayload } from "../shared/diagnostics.ts";
 import type { IncomingHttpHeaders } from "node:http";
@@ -18,44 +19,7 @@ import { readJson } from "../shared/json.ts";
 // AUTHENTICATION_FAILED, and a login whose handshake ended without a session. Its opening and its remedy also frame the sentence that names a code the vocabulary
 // does not know, so the two read alike.
 const SIGN_IN_FAILED_OPENING = "Unable to authenticate with the UniFi Protect controller";
-const SIGN_IN_FAILED_REMEDY = "Please check the configured address, username, and password.";
 const SIGN_IN_FAILED = SIGN_IN_FAILED_OPENING + ". " + SIGN_IN_FAILED_REMEDY;
-
-// The shape of a refusal code a sentence may name: capitals, digits and underscores, the shape every UniFi OS sign-in code takes. A code of any other shape keeps
-// the generic sentence, so a log quotes nothing of the controller's answer beyond a token of this shape.
-const QUOTABLE_SIGN_IN_CODE = /^[A-Z0-9_]{1,64}$/;
-
-// One refusal the controller names by its code: the kind of refusal it is, the clause that completes its sentence, and the remedy that follows where one helps.
-interface SignInRefusal {
-
-  readonly clause: string;
-  readonly kind: "account" | "console" | "permission";
-  readonly remedy?: string;
-}
-
-/* The refusals UniFi OS names, by the code its answer carries. The kind decides how a sentence opens and which class it throws: an `"account"` refusal is the
- * account's own standing, a `"permission"` refusal is an account the console admits but that may not use it and throws ProtectAuthorizationError, and a
- * `"console"` refusal is a condition of the console that kept it from checking the sign-in at all. A console condition still throws ProtectAuthError rather than a
- * request error, so a caller backs off from it on the refusal schedule: every retry posts the password, and whether UniFi OS counts such an attempt toward its
- * lockout cannot be seen.
- */
-const SIGN_IN_REFUSALS: Readonly<Record<string, SignInRefusal>> = {
-
-  AUTHENTICATION_FAILED_ACCOUNT_LOCKED: { clause: "the account is locked", kind: "account" },
-  AUTHENTICATION_FAILED_ACCOUNT_NOT_EXIST_LOCALLY: { clause: "the account has no access to this console", kind: "permission" },
-  AUTHENTICATION_FAILED_ACCOUNT_PENDING: { clause: "the account is pending activation", kind: "account" },
-  AUTHENTICATION_FAILED_DIRECTORY_UNREACHABLE_LDAP: { clause: "the console cannot reach its directory server", kind: "console" },
-  AUTHENTICATION_FAILED_INVALID_CREDENTIALS: { clause: "the username or password is incorrect", kind: "account",
-    remedy: "Please check the configured username and password." },
-  AUTHENTICATION_FAILED_NO_INTERNET: { clause: "the console has no internet connection", kind: "console" },
-  AUTHENTICATION_FAILED_NTP_OUT_OF_SYNC: { clause: "the console's clock is out of sync", kind: "console" },
-  AUTHENTICATION_FAILED_REACH_UI_DOMAIN: { clause: "the console cannot reach ui.com", kind: "console" },
-  AUTHENTICATION_FAILED_USER_INVALID_PERMISSION: { clause: "the account has no access to this console", kind: "permission" },
-  AUTHENTICATION_FAILED_USER_IS_DEACTIVATED: { clause: "the account is deactivated", kind: "account" },
-  MFA_AUTH_REQUIRED: { clause: "the account requires multi-factor authentication, which this library cannot complete", kind: "account",
-    remedy: "Please use a local UniFi OS account without multi-factor authentication." },
-  USER_NOT_VERIFIED: { clause: "the account is not verified", kind: "account" }
-};
 
 /**
  * The credentials for a Protect controller. `host` is the controller's URL authority, the address without a scheme as a URL carries it: an IPv6 literal bracketed and
@@ -146,11 +110,12 @@ function readSignInReason(response: ProtectResponse): ProtectSignInReason | unde
 }
 
 /**
- * Build the error a refused sign-in throws from the login answer its status read as a verdict. The controller's code chooses the sentence and the class: a code the
- * vocabulary names reads in the library's words and throws by its kind, {@link ProtectAuthorizationError} for an account that may not use the console and
- * {@link ProtectAuthError} for every other, while any other code of the quotable shape is named in an otherwise generic sentence. No code, a code of another
- * shape or the generic `AUTHENTICATION_FAILED` keeps the generic sentence. The controller's message never enters the sentence: it stays beside the code on the
- * error's `signInReason`, so a log quotes nothing of the controller's answer beyond a code of capitals, digits and underscores.
+ * Build the error a refused sign-in throws from the login answer its status read as a verdict. The controller's code, read through the sign-in refusal
+ * vocabulary, chooses the sentence and the class: a code the vocabulary names reads in the library's words and throws by its kind,
+ * {@link ProtectAuthorizationError} for an account that may not use the console and {@link ProtectAuthError} for every other, while any other code of the
+ * quotable shape is named in an otherwise generic sentence. No code, a code of another shape or the generic `AUTHENTICATION_FAILED` keeps the generic sentence.
+ * The controller's message never enters the sentence: it stays beside the code on the error's `signInReason`, so a log quotes nothing of the controller's answer
+ * beyond a code of capitals, digits and underscores.
  *
  * @param response - The refused login's answer.
  *
@@ -159,19 +124,13 @@ function readSignInReason(response: ProtectResponse): ProtectSignInReason | unde
 function refusedSignIn(response: ProtectResponse): ProtectAuthError | ProtectAuthorizationError {
 
   const signInReason = readSignInReason(response);
-  const code = signInReason?.code;
+  const refusal = readSignInRefusal(signInReason?.code);
   const options = { signInReason, statusCode: response.statusCode };
 
-  if((code === undefined) || (code === "AUTHENTICATION_FAILED") || !QUOTABLE_SIGN_IN_CODE.test(code)) {
+  if(refusal.kind === "unnamed") {
 
-    return new ProtectAuthError(SIGN_IN_FAILED, options);
-  }
-
-  const refusal = SIGN_IN_REFUSALS[code];
-
-  if(refusal === undefined) {
-
-    return new ProtectAuthError(SIGN_IN_FAILED_OPENING + ", which refused the sign-in as " + code + ". " + SIGN_IN_FAILED_REMEDY, options);
+    return new ProtectAuthError((refusal.code === undefined) ? SIGN_IN_FAILED :
+      (SIGN_IN_FAILED_OPENING + ", which refused the sign-in as " + refusal.code + ". " + refusal.remedy), options);
   }
 
   const sentence = ((refusal.kind === "console") ? "The UniFi Protect controller could not check the sign-in because " :

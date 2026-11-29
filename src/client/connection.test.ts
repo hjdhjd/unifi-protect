@@ -9,7 +9,7 @@ import type { ConnectionState, ConnectionTransition, ThrottleSource } from "./co
 import { PROTECT_EVENTS_WATCHDOG_TIMEOUT, PROTECT_REBOOT_ANTICIPATION_WINDOW_MS, PROTECT_RECOVERY_BACKOFF_KNOWN_MS, PROTECT_RECOVERY_BACKOFF_UNKNOWN_MS,
   PROTECT_RECOVERY_REFUSAL_SCHEDULE_MS, PROTECT_RECOVERY_STEADY_INTERVAL_MS } from "../shared/settings.ts";
 import { ProtectAbortedError, ProtectAuthError, ProtectAuthorizationError, ProtectBootstrapError, ProtectCertificateError, ProtectError,
-  ProtectNetworkError, ProtectRequestError } from "../shared/errors.ts";
+  ProtectNetworkError, ProtectRequestError, ProtectTimeoutError } from "../shared/errors.ts";
 import { TIME_OF_DAY_STEP_MS, capturingLog, expectAt, settlement, silentLog } from "../shared/testing.helpers.ts";
 import { TestClock, advanceThroughSchedule, errnoError, present } from "homebridge-plugin-utils/testing";
 import { buildPacket, jsonActionFrame, jsonDataFrame, makeActionHeader } from "../protocol/realtime/packet.helpers.ts";
@@ -35,12 +35,14 @@ const BOOT_TIME = 1700000000000;
 // second, the finest an HTTP-date carries, so a date built from it reads back exactly.
 const REAL_INSTANT = 1792929600000;
 
-// A phrase unique to each of the lost line's sentences, so a reading by sentence tells a refused sign-in, a rate limit, a fault a person must fix and an
-// unreachable controller apart.
-const MUST_FIX_SENTENCE = "cannot be reached until its certificate or its address is fixed";
-const RATE_LIMIT_SENTENCE = "is rate limiting requests";
-const REFUSAL_SENTENCE = "is refusing the sign-in";
-const UNREACHABLE_SENTENCE = "appears unreachable";
+// The word every lost line closes on as it names what recovery does next, so a reading by it finds every lost line whatever its cause.
+const LOST_LINE = "Retrying";
+
+// A phrase that tells the lost lines of a refused sign-in, a rate limit and a controller that cannot be reached apart, so a reading by phrase counts how often
+// each was announced.
+const RATE_LIMIT_SENTENCE = "is limiting requests";
+const REFUSAL_SENTENCE = "Unable to sign in";
+const UNREACHABLE_SENTENCE = "Unable to reach";
 
 // A test-controllable throttle source: the narrow surface the monitor consumes, plus a `set` knob that flips the verdict and emits the matching rail (mirroring the real
 // transport's breaker, which only emits on an actual edge).
@@ -317,6 +319,18 @@ async function assertRecoveryDelays(options: { delays: readonly number[]; label:
 function lostLines(log: CapturingLogger, phrase: string): CapturedLogEntry["level"][] {
 
   return log.entries.filter((entry) => entry.message.includes(phrase)).map(({ level }) => level);
+}
+
+// Every reconnect line in the order logged, with its level, so a row reads how a relaunch was announced in one assertion.
+function reconnectLines(log: CapturingLogger): Pick<CapturedLogEntry, "level" | "message">[] {
+
+  return log.entries.filter((entry) => entry.message.includes("Reconnecting")).map(({ level, message }) => ({ level, message }));
+}
+
+// The platform's resolver error for a host name it could not resolve, carrying the code it failed with and the name it was asked for, as getaddrinfo's do.
+function unresolved(code: "EAI_AGAIN" | "ENOTFOUND"): Error {
+
+  return Object.assign(errnoError("getaddrinfo " + code + " controller.example", code), { hostname: "controller.example" });
 }
 
 // A controller's answer other than a refused sign-in, a rate limit among them, as the transport classifies it: the HTTP-status error carrying the answer's headers,
@@ -867,7 +881,7 @@ describe("ConnectionMonitor", () => {
 
       await expectAt(() => monitor.state === "lost", { message: "expected the failed probe to conclude the connection lost" });
 
-      const loss = log.entries.find((entry) => entry.message.includes("The UniFi Protect controller appears unreachable;"));
+      const loss = log.entries.find((entry) => entry.message === "Unable to reach the UniFi Protect controller: a network error occurred. Retrying until it responds.");
 
       assert.ok(loss, "the confirmed loss was logged");
       assert.equal(loss.level, "warn", "a confirmed connection loss still warns");
@@ -875,27 +889,61 @@ describe("ConnectionMonitor", () => {
       await monitor[Symbol.asyncDispose]();
     });
 
-    /* The lost line's level by its cause, a row per cause: a fault a person must fix and a refused sign-in at error, each in its own sentence, a rate limit at
-     * warning in its own, and every fault that heals itself at warning. A pool reset is among the last, the level table reading its kind as quiet while dialing,
-     * because a lost connection always matters to a user and the line is never quieter than a warning.
+    /* The lost line by its cause, a row per sentence: the sentence names the cause and what recovery does next, the level is its class's, and the line carries no
+     * context. A refused sign-in is worded from its code, a refusal the vocabulary names in its own clause and one naming no code in the generic clause, and an
+     * address that does not resolve is named by the host name its resolver's error carries, whichever class its code puts it in. Some rows arrive wrapped in a
+     * bootstrap error, as a re-bootstrap's failures do, so the sentence is chosen from the fault the wrapper carries. A pool reset is among the network errors, the
+     * level table reading its kind as quiet while dialing, because a lost connection always matters to a user and the line is never quieter than a warning.
      */
-    const lossLevels: readonly { level: CapturedLogEntry["level"]; name: string; reason: ProtectError; sentence: string }[] = [
+    const lossSentences: readonly { level: CapturedLogEntry["level"]; name: string; reason: ProtectError; sentence: string }[] = [
 
+      { level: "error", name: "a refusal the vocabulary names",
+        reason: new ProtectAuthError("The UniFi Protect controller refused the sign-in because the account is locked.",
+          { signInReason: { code: "AUTHENTICATION_FAILED_ACCOUNT_LOCKED", message: "A synthetic refusal." }, statusCode: 403 }),
+        sentence: "Unable to sign in to the UniFi Protect controller: the account is locked. Retrying periodically." },
+      { level: "error", name: "a permission refusal",
+        reason: new ProtectAuthorizationError("The UniFi Protect controller refused the sign-in because the account has no access to this console.",
+          { signInReason: { code: "AUTHENTICATION_FAILED_USER_INVALID_PERMISSION", message: "A synthetic refusal." }, statusCode: 403 }),
+        sentence: "Unable to sign in to the UniFi Protect controller: the account has no access to this console. Retrying periodically." },
+      { level: "error", name: "a refusal naming no code", reason: new ProtectAuthError("refused", { statusCode: 401 }),
+        sentence: "Unable to sign in to the UniFi Protect controller: the sign-in was refused. Please check the configured address, username, and password. " +
+          "Retrying periodically." },
+      { level: "warn", name: "a rate limit", reason: answeredWith({ statusCode: 429 }),
+        sentence: "The UniFi Protect controller is limiting requests. Retrying more slowly until it allows them again." },
       { level: "error", name: "a certificate nothing trusts",
-        reason: new ProtectCertificateError({ cause: errnoError("self-signed certificate", "DEPTH_ZERO_SELF_SIGNED_CERT"), host: HOST }), sentence: MUST_FIX_SENTENCE },
+        reason: new ProtectCertificateError({ cause: errnoError("self-signed certificate", "DEPTH_ZERO_SELF_SIGNED_CERT"), host: HOST }),
+        sentence: "Unable to connect to the UniFi Protect controller: its certificate could not be verified. Retrying periodically." },
       { level: "error", name: "a host name that does not resolve",
+        reason: new ProtectBootstrapError("Unable to fetch the UniFi Protect controller bootstrap.",
+          { cause: new ProtectNetworkError("A network error occurred communicating with the UniFi Protect controller.", { cause: unresolved("ENOTFOUND") }),
+            stage: "fetch" }),
+        sentence: "Unable to reach the UniFi Protect controller: its address (controller.example) could not be found. Retrying until it responds." },
+      { level: "warn", name: "a resolver failing temporarily",
+        reason: new ProtectNetworkError("A network error occurred communicating with the UniFi Protect controller.", { cause: unresolved("EAI_AGAIN") }),
+        sentence: "Unable to reach the UniFi Protect controller: its address (controller.example) could not be found. Retrying until it responds." },
+      { level: "error", name: "a host name that does not resolve, its error naming no host",
         reason: new ProtectNetworkError("A network error occurred communicating with the UniFi Protect controller.",
-          { cause: errnoError("getaddrinfo ENOTFOUND controller", "ENOTFOUND") }), sentence: MUST_FIX_SENTENCE },
-      { level: "error", name: "a refused sign-in", reason: new ProtectAuthError("refused", { statusCode: 401 }), sentence: REFUSAL_SENTENCE },
-      { level: "warn", name: "a rate limit", reason: answeredWith({ statusCode: 429 }), sentence: RATE_LIMIT_SENTENCE },
-      { level: "warn", name: "a reason carrying no code", reason: new ProtectNetworkError("unreachable"), sentence: UNREACHABLE_SENTENCE },
+          { cause: errnoError("getaddrinfo ENOTFOUND", "ENOTFOUND") }),
+        sentence: "Unable to reach the UniFi Protect controller: its address could not be found. Retrying until it responds." },
+      { level: "warn", name: "an answer with an error status",
+        reason: new ProtectBootstrapError("Unable to fetch the UniFi Protect controller bootstrap.", { cause: answeredWith({ statusCode: 500 }), stage: "fetch" }),
+        sentence: "Unable to connect to the UniFi Protect controller: it answered with an error. Retrying until it recovers." },
+      { level: "warn", name: "a connection attempt that timed out",
+        reason: new ProtectTimeoutError("The connection to the UniFi Protect controller timed out.", { cause: new errors.ConnectTimeoutError(), elapsedMs: 10000 }),
+        sentence: "Unable to reach the UniFi Protect controller: the connection timed out. Retrying until it responds." },
+      { level: "warn", name: "a reply that did not arrive in time",
+        reason: new ProtectTimeoutError("The UniFi Protect controller did not respond before the request deadline elapsed.",
+          { cause: new DOMException("The operation was aborted due to timeout", "TimeoutError"), elapsedMs: 10000 }),
+        sentence: "Unable to reach the UniFi Protect controller: it did not respond in time. Retrying until it responds." },
+      { level: "warn", name: "a reason carrying no code", reason: new ProtectNetworkError("unreachable"),
+        sentence: "Unable to reach the UniFi Protect controller: a network error occurred. Retrying until it responds." },
       { level: "warn", name: "a pool reset", reason: new ProtectNetworkError("The request was interrupted because the connection pool was reset.",
-        { cause: new errors.ClientDestroyedError() }), sentence: UNREACHABLE_SENTENCE }
+        { cause: new errors.ClientDestroyedError() }), sentence: "Unable to reach the UniFi Protect controller: a network error occurred. Retrying until it responds." }
     ];
 
-    for(const { level, name, reason, sentence } of lossLevels) {
+    for(const { level, name, reason, sentence } of lossSentences) {
 
-      test("a loss on " + name + " is announced in its own sentence at " + level, async () => {
+      test("a loss on " + name + " is announced in its own sentence at " + level + ", with no context", async () => {
 
         const log = capturingLog();
         const { clock, control, events, monitor, streams } = harness({ log });
@@ -909,13 +957,70 @@ describe("ConnectionMonitor", () => {
 
         await expectAt(() => monitor.state === "lost", { message: "expected the failed probe to conclude the connection lost" });
 
-        assert.deepEqual(lostLines(log, "the connection is lost"), [level], "the loss is announced once, at " + level);
-        assert.deepEqual(lostLines(log, sentence), [level], "in the sentence its cause calls for");
+        assert.deepEqual(log.entries.filter((entry) => entry.message.includes(LOST_LINE)), [{ args: [], level, message: sentence }],
+          "the loss is announced once, in the sentence its cause calls for, at its class's level and with no context");
         assert.deepEqual(events.lost, [reason], "and controllerLost carries the fault that concluded it");
 
         await monitor[Symbol.asyncDispose]();
       });
     }
+
+    /* The reconnect line by the episode its relaunch begins in. A relaunch while the controller still answers and no loss has been announced is one warning,
+     * naming a timeout for a stream that went silent and an interruption for a socket's fault, so a stream drop logs one line.
+     */
+    const reconnectWarnings: readonly { drop: (rig: ReturnType<typeof harness>) => void; message: string; name: string }[] = [
+
+      { drop: ({ clock }): void => clock.advance(PROTECT_EVENTS_WATCHDOG_TIMEOUT), message: "The UniFi Protect realtime events stream timed out. Reconnecting.",
+        name: "a stream that went silent" },
+      { drop: ({ streams }): void => streams[0]?.emitError(new Error("socket dropped")),
+        message: "The UniFi Protect realtime events stream was interrupted. Reconnecting.", name: "a socket's fault" }
+    ];
+
+    for(const { drop, message, name } of reconnectWarnings) {
+
+      test("a relaunch after " + name + " on a healthy connection logs one warning naming it", async () => {
+
+        const log = capturingLog();
+        const rig = harness({ log });
+
+        await rig.monitor.opened;
+        await settle();
+
+        drop(rig);
+        await settle();
+        await pump(rig.clock);
+
+        await expectAt(() => rig.monitor.state === "healthy", { message: "expected the relaunch to recover" });
+
+        assert.deepEqual(reconnectLines(log), [{ level: "warn", message }], "the relaunch is announced once, at warning, naming what dropped the stream");
+
+        await rig.monitor[Symbol.asyncDispose]();
+      });
+    }
+
+    test("a relaunch inside an episode that announced a loss logs at debug, the lost and recovered lines already telling that story", async () => {
+
+      const log = capturingLog();
+      const { clock, control, monitor, streams } = harness({ log });
+
+      await monitor.opened;
+      await settle();
+
+      // The first attempt finds the controller unreachable, so the loss is announced, and the next one answers, so its relaunch begins inside that episode.
+      control.setVerifyError(new ProtectNetworkError("unreachable"));
+      streams[0]?.emitError(new Error("socket dropped"));
+      await pump(clock);
+      await expectAt(() => monitor.state === "lost", { message: "expected the failed probe to conclude the connection lost" });
+
+      control.setVerifyError(null);
+      await pump(clock);
+      await expectAt(() => monitor.state === "healthy", { message: "expected recovery once the controller returned" });
+
+      assert.deepEqual(reconnectLines(log), [{ level: "debug", message: "Reconnecting the UniFi Protect realtime events stream." }],
+        "the relaunch logs once, at debug, and never as a warning");
+
+      await monitor[Symbol.asyncDispose]();
+    });
 
     test("an episode that turns between an unreachable controller and a certificate verdict announces each turn at its level, while the network track runs on",
       async () => {
@@ -943,13 +1048,12 @@ describe("ConnectionMonitor", () => {
         await assertRecoveryDelays({ delays: [ ...PROTECT_RECOVERY_BACKOFF_UNKNOWN_MS.slice(3), PROTECT_RECOVERY_STEADY_INTERVAL_MS ], label: "once unreachable again",
           rig: { clock, control } });
 
-        assert.deepEqual(log.entries.filter((entry) => entry.message.includes("the connection is lost")).map(({ level, message }) => ({ level, message })), [
+        assert.deepEqual(log.entries.filter((entry) => entry.message.includes(LOST_LINE)).map(({ level, message }) => ({ level, message })), [
 
-          { level: "warn", message: "The UniFi Protect controller appears unreachable; the connection is lost and recovery is polling." },
-          { level: "error",
-            message: "The UniFi Protect controller cannot be reached until its certificate or its address is fixed; the connection is lost and recovery is polling." },
-          { level: "warn", message: "The UniFi Protect controller appears unreachable; the connection is lost and recovery is polling." }
-        ], "each turn of class is announced once, the certificate verdict met twice in a row announced once, at error with the sentence that asks for the fix");
+          { level: "warn", message: "Unable to reach the UniFi Protect controller: a network error occurred. Retrying until it responds." },
+          { level: "error", message: "Unable to connect to the UniFi Protect controller: its certificate could not be verified. Retrying periodically." },
+          { level: "warn", message: "Unable to reach the UniFi Protect controller: a network error occurred. Retrying until it responds." }
+        ], "each turn of class is announced once, the certificate verdict met twice in a row announced once, at error with the sentence that names it");
         assert.deepEqual(events.lost, [ unreachable, certificate, unreachable ], "and controllerLost fires at each turn and only then");
 
         await monitor[Symbol.asyncDispose]();
@@ -976,12 +1080,11 @@ describe("ConnectionMonitor", () => {
       control.setVerifyError(rateLimit);
       await assertRecoveryDelays({ delays: PROTECT_RECOVERY_REFUSAL_SCHEDULE_MS.backoff.slice(1, 3), label: "once rate limited", rig: { clock, control } });
 
-      assert.deepEqual(log.entries.filter((entry) => entry.message.includes("the connection is lost")).map(({ level, message }) => ({ level, message })), [
+      assert.deepEqual(log.entries.filter((entry) => entry.message.includes(LOST_LINE)).map(({ level, message }) => ({ level, message })), [
 
-        { level: "error",
-          message: "The UniFi Protect controller is refusing the sign-in; the connection is lost and recovery is retrying on the slower refusal schedule." },
-        { level: "warn",
-          message: "The UniFi Protect controller is rate limiting requests; the connection is lost and recovery is retrying on the slower refusal schedule." }
+        { level: "error", message: "Unable to sign in to the UniFi Protect controller: the sign-in was refused. Please check the configured address, username, and " +
+          "password. Retrying periodically." },
+        { level: "warn", message: "The UniFi Protect controller is limiting requests. Retrying more slowly until it allows them again." }
       ], "the refusal is announced once at error, and the turn to a rate limit once at warning, in its own sentence, across the attempts that meet it");
       assert.deepEqual(events.lost, [ refusal, rateLimit ], "and controllerLost fires at the turn and only then");
 
@@ -1522,11 +1625,10 @@ describe("ConnectionMonitor", () => {
       await assertRecoveryDelays({ delays: [ ...PROTECT_RECOVERY_BACKOFF_UNKNOWN_MS.slice(0, 1), ...PROTECT_RECOVERY_REFUSAL_SCHEDULE_MS.backoff,
         PROTECT_RECOVERY_REFUSAL_SCHEDULE_MS.steady, PROTECT_RECOVERY_REFUSAL_SCHEDULE_MS.steady ], label: "while refusing", rig: { clock, control } });
 
-      const announced = log.entries.find((entry) => entry.message.includes("the connection is lost"));
+      const announced = log.entries.find((entry) => entry.message.includes(LOST_LINE));
 
-      assert.equal(announced?.message,
-        "The UniFi Protect controller is refusing the sign-in; the connection is lost and recovery is retrying on the slower refusal schedule.",
-        "the lost line, found by the phrase every lost line shares, is the refusal sentence");
+      assert.equal(announced?.message, "Unable to sign in to the UniFi Protect controller: the sign-in was refused. Please check the configured address, username, " +
+        "and password. Retrying periodically.", "the lost line, found by the word every lost line shares, is the refusal sentence");
       assert.equal(announced.level, "error", "a refusal waits on a person to fix the credentials, so it logs at error");
       assert.deepEqual(lostLines(log, REFUSAL_SENTENCE), ["error"], "the refusal is announced once for the whole walk");
       assert.deepEqual(lostLines(log, UNREACHABLE_SENTENCE), [], "and never as an unreachable controller");
@@ -2359,7 +2461,7 @@ describe("ConnectionMonitor", () => {
       await monitor[Symbol.asyncDispose]();
     });
 
-    test("the lost line and the edge into lost both carry the failure's whole chain", async () => {
+    test("the debug line beside the lost line and the edge into lost both carry the failure's whole chain", async () => {
 
       const log = capturingLog();
       const { clock, control, events, monitor, streams } = harness({ log });
@@ -2373,17 +2475,19 @@ describe("ConnectionMonitor", () => {
 
       await expectAt(() => monitor.state === "lost", { message: "expected the connection to be reported lost" });
 
-      const announced = log.entries.find((entry) => entry.message.includes("the connection is lost"));
+      const announced = log.entries.find((entry) => entry.message.includes(LOST_LINE));
+      const detail = log.entries.find((entry) => (entry.level === "debug") && (entry.message === "Lost the connection to the UniFi Protect controller."));
 
-      assert.ok(announced, "the loss is announced");
-      assert.deepEqual(announced.args, [{ reason: "The UniFi Protect controller could not be reached: connect ECONNREFUSED" }],
-        "the lost line carries the errno the cause held rather than the wrapper's sentence alone");
+      assert.deepEqual(announced?.args, [], "the lost line carries no context");
+      assert.ok(detail, "the fault is recorded beside the lost line at debug");
+      assert.deepEqual(detail.args, [{ reason: "The UniFi Protect controller could not be reached: connect ECONNREFUSED" }],
+        "the debug line carries the errno the cause held rather than the wrapper's sentence alone");
 
       const intoLost = events.transitions.find((transition) => transition.to === "lost");
 
       assert.ok(intoLost, "the edge into lost is announced");
       assert.equal(intoLost.reason, "The UniFi Protect controller could not be reached: connect ECONNREFUSED",
-        "a consumer reading the transition sees exactly what the lost line said");
+        "a consumer reading the transition sees exactly what the debug line logged");
 
       await monitor[Symbol.asyncDispose]();
     });

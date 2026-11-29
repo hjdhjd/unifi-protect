@@ -466,20 +466,22 @@ export class EventStream implements AsyncDisposable {
    * verdict among them. An injected socket has no connector of ours, and there its event error is the whole account. That one cause is the typed failure's cause
    * as well as the line's subject, so the line and the failure always name the same fault.
    *
-   * The one cause, classified once, is the fault the teardown runs for, carrying the typed error and the line an open stream logs at the level the connection-fault
-   * table answers. Where the failure goes depends on whether the socket had opened, and the teardown decides it after the release: an open stream's fault goes on
-   * the error rail, so the ConnectionMonitor recovers, and then logs its line; a stream that never opened settles its handshake with the failure, logs nothing and
-   * puts nothing on the rail, because its caller reports it from the rejection, so a line here as well would log one failure twice, and a rail fault would start a
-   * recovery for a connect that caller is already failing.
+   * The one cause, classified once, is the fault the teardown runs for, carrying the typed error and the line an open stream logs, at debug whatever level above
+   * quiet the connection-fault table answered, because the ConnectionMonitor announces the drop, while a quiet answer carries no line. Where the failure goes depends
+   * on whether the socket had opened, and the teardown decides it after the release: an open stream's fault goes on the error rail, so the ConnectionMonitor
+   * recovers, and then logs its line; a stream that never opened settles its handshake with the failure, logs nothing and puts nothing on the rail, because its
+   * caller reports it from the rejection, so a line here as well would log one failure twice, and a rail fault would start a recovery for a connect that caller is
+   * already failing.
    */
   #onError(event: ProtectWebSocketErrorEvent): void {
 
     const connector = this.#owned?.connector;
     const cause = connector?.lastDialFailure ?? connector?.lastConnectionFailure ?? event.error;
-
-    this.#shutdown(socketFault({ cause, elapsed: millisecondsSince(this.#connectStartedAt, { clock: this.#clock }),
+    const fault = socketFault({ cause, elapsed: millisecondsSince(this.#connectStartedAt, { clock: this.#clock }),
       failed: "The UniFi Protect realtime events API connection failed.", host: this.#address, open: this.#live, reason: "the events stream connection errored",
-      reported: "The UniFi Protect realtime events API reported an error.", timedOut: "The UniFi Protect realtime events API connection timed out." }));
+      reported: "The UniFi Protect realtime events API reported an error.", timedOut: "The UniFi Protect realtime events API connection timed out." });
+
+    this.#shutdown({ ...fault, line: (fault.line === null) ? null : { ...fault.line, level: "debug" } });
   }
 
   /* The single teardown, run once whether the socket's close event, an error, the watchdog, the caller's signal or an explicit close starts it, with the reason it
@@ -689,7 +691,7 @@ export class EventStream implements AsyncDisposable {
 
   /* The silence watchdog. Each pass waits one threshold on the injected clock, then checks how long the channel has been quiet; once that crosses the threshold the
    * channel is presumed dead-but-not-closed, so the typed stall travels into the teardown as its fault, which reports it once the connection is released. An open
-   * stream's stall carries a warning line, since recovery heals it, and goes on the error rail, the ConnectionMonitor's cue to recover; a stream that never opened
+   * stream's stall carries a debug line, because the ConnectionMonitor announces the drop, and goes on the error rail, its cue to recover; a stream that never opened
    * settles its handshake with it instead, logging nothing and putting nothing on the rail, as a socket error before open does, because its caller is already
    * failing that connect and reports the stall from the rejection. The teardown detaches the socket's error listener before it reports, so a stall never logs
    * beside a socket error for the same failure.
@@ -713,7 +715,7 @@ export class EventStream implements AsyncDisposable {
         if(silentForMs >= PROTECT_EVENTS_WATCHDOG_TIMEOUT) {
 
           const stall = new ProtectStallError("The UniFi Protect realtime events API produced no data within the watchdog window.", { silentForMs });
-          const line: SocketFaultLine | null = this.#live ? { context: { silentForMs }, level: "warn",
+          const line: SocketFaultLine | null = this.#live ? { context: { silentForMs }, level: "debug",
             message: "The UniFi Protect realtime events API went silent beyond the watchdog window; tearing down the stalled connection." } : null;
 
           this.#shutdown({ error: stall, kind: "fault", line, reason: "the events stream stalled past the watchdog window" });

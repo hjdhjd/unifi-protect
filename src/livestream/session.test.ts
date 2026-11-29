@@ -927,7 +927,7 @@ describe("LivestreamSession", () => {
       }
     });
 
-    test("a refusal of what the stream sent ends the session as a fault with one warning", async () => {
+    test("a refusal of what the stream sent ends the session as a fault with one debug line", async () => {
 
       const log = capturingLog();
       const { session, ws } = await openSession({ log, spec: { upstream: "ubv" } });
@@ -943,8 +943,8 @@ describe("LivestreamSession", () => {
       assert.ok(error instanceof ProtectProtocolError);
       assert.ok(Object.is(session.closeCause, error), "the refusal is the closure's cause");
       assert.deepEqual([ info.code, info.reason ], [ 1006, "the livestream sent media the library could not read" ]);
-      assert.deepEqual(log.entries.filter(({ level }) => level === "warn").map(({ args, message }) => ({ args, message })), [{ args: [{ error }],
-        message: UNREADABLE }]);
+      assert.deepEqual(log.entries.filter(({ message }) => message === UNREADABLE).map(({ args, level }) => ({ args, level })), [{ args: [{ error }],
+        level: "debug" }]);
     });
   });
 
