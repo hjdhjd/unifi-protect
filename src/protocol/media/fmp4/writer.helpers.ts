@@ -52,12 +52,25 @@ export interface FragmentTrack {
   readonly trunVersion: number;
 }
 
-// One media segment read back: its top-level boxes in order, the boxes its `moof` holds in order, its `mfhd` version and sequence number, and its tracks.
+// A producer reference read back: its version and flags, its reference track id, its NTP timestamp's seconds and fraction, and its media time.
+export interface FragmentReference {
+
+  readonly flags: number;
+  readonly mediaTime: number;
+  readonly ntpFraction: number;
+  readonly ntpSeconds: number;
+  readonly trackId: number;
+  readonly version: number;
+}
+
+// One media segment read back: its top-level boxes in order, the boxes its `moof` holds in order, its `mfhd` version and sequence number, its producer reference
+// when it carries one, and its tracks.
 export interface Fragment {
 
   readonly boxes: readonly string[];
   readonly mfhdVersion: number;
   readonly moofBoxes: readonly string[];
+  readonly prft: FragmentReference | undefined;
   readonly sequence: number;
   readonly tracks: readonly FragmentTrack[];
 }
@@ -78,18 +91,23 @@ function field(segment: Buffer, span: Span | undefined, offset: number, width: 1
 /* Read a media segment back. The `moof` opens with its `mfhd`, a full box holding the 32-bit sequence number, then one `traf` per track. Each `traf` holds a `tfhd`
  * (a full box with the 32-bit track id), a `tfdt` (a full box with a 64-bit decode time at version 1), and a `trun` (a full box with the 32-bit sample count, the
  * 32-bit data offset counted from the moof's first byte, then a 32-bit duration, size and flags per sample). Each sample is sliced from the segment at the data
- * offset plus the sizes of the samples before it.
+ * offset plus the sizes of the samples before it. A `prft` among the top-level boxes is a full box holding the 32-bit reference track id, the 64-bit NTP timestamp
+ * as its 32-bit seconds and then its 32-bit fraction, and at version 1 the 64-bit media time.
  */
 export function readFragment(segment: Buffer): Fragment {
 
   const top = [...children(segment, { end: segment.length, start: 0 })];
   const moof = findChild(segment, { end: segment.length, start: 0 }, "moof");
+  const prft = findChild(segment, { end: segment.length, start: 0 }, "prft");
 
   if(moof === undefined) {
 
     throw new Error("The segment holds no moof.");
   }
 
+  const reference = (prft === undefined) ? undefined : { flags: field(segment, prft, 0, 4) & 0xffffff,
+    mediaTime: (field(segment, prft, 16, 4) * (2 ** 32)) + field(segment, prft, 20, 4), ntpFraction: field(segment, prft, 12, 4),
+    ntpSeconds: field(segment, prft, 8, 4), trackId: field(segment, prft, 4, 4), version: field(segment, prft, 0, 1) };
   const moofStart = moof.start - 8;
   const mfhd = findChild(segment, moof, "mfhd");
   const tracks = [...children(segment, moof)].filter((box) => box.type === "traf").map((traf) => {
@@ -117,5 +135,5 @@ export function readFragment(segment: Buffer): Fragment {
   });
 
   return { boxes: top.map((box) => box.type), mfhdVersion: field(segment, mfhd, 0, 1), moofBoxes: [...children(segment, moof)].map((box) => box.type),
-    sequence: field(segment, mfhd, 4, 4), tracks };
+    prft: reference, sequence: field(segment, mfhd, 4, 4), tracks };
 }

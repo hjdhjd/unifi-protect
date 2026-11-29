@@ -1,16 +1,18 @@
 /* Copyright(C) 2019-2026, HJD (https://github.com/hjdhjd). All rights reserved.
  *
- * ubv.test.ts: Tests for the UBV reader - each track's record read as its frame under either header, the records read past, the timestamp's halves, the
- * payload's padding, the zero-copy views and the copy a cut header is held as, a stream cut anywhere, and each refusal.
+ * ubv.test.ts: Tests for the UBV reader - each track's record read as its frame under either header, the clock record read as its wall clock, the records read
+ * past, a malformed clock's among them, the timestamp's halves, the payload's padding, the zero-copy views and the copy a cut header is held as, a stream cut
+ * anywhere, and each refusal.
  */
 import { AV1_FRAME, H264_IDR, H264_NON_IDR, H265_TRAIL_R, adtsFrame, h264Unit, h265Unit, lengthPrefixed, obu, opusPacket,
   temporalDelimiter } from "./codecs/codecs.helpers.ts";
+import type { MediaFrame, StreamItem } from "./frames.ts";
 import { UBV_AAC, UBV_AV1, UBV_CLOCK, UBV_H264, UBV_H265, UBV_OPUS, ubvRecord } from "./ubv.helpers.ts";
 import { describe, test } from "node:test";
-import type { MediaFrame } from "./frames.ts";
 import { ProtectProtocolError } from "../../shared/errors.ts";
 import { UbvReader } from "./ubv.ts";
 import assert from "node:assert/strict";
+import { u32 } from "./boxes.ts";
 
 // The payloads each track carries, every byte a stated value. The H.264 frame is one IDR slice behind its length prefix; the HEVC frame one trailing slice; the
 // AV1 temporal unit a temporal delimiter and a frame OBU, 13 bytes; the AAC frame AAC-LC at sampling-frequency index 3 (48000 Hz) in two channels behind a
@@ -34,10 +36,21 @@ const AV1_READ: MediaFrame = { codec: "av1", data: AV1_PAYLOAD, keyframe: true, 
 const AAC_READ: MediaFrame = { codec: "aac", data: AAC_PAYLOAD, kind: "audio", rate: 48000, timestamp: 192000040 };
 const OPUS_READ: MediaFrame = { codec: "opus", data: OPUS_PAYLOAD, kind: "audio", rate: 48000, timestamp: 192001440 };
 
-// A clock record under the 16-byte header with an eight-byte payload, a record of track 2048 under the 20-byte header, one of track 77 under the 16-byte header,
-// and an empty one of track 512 under the 16-byte header, 20 bytes, the shortest record and exactly the longest header's length: none is a media track, so each
-// is read past.
-const CLOCK_RECORD = ubvRecord({ longHeader: false, payload: Buffer.from([ 0, 0, 0, 0, 0x3b, 0x9a, 0xca, 0x07 ]), timestamp: 0x1234, track: UBV_CLOCK });
+// A clock record's payload: 32-bit Unix seconds, then the 32-bit nanoseconds past them.
+function clockPayload(seconds: number, nanoseconds: number): Buffer {
+
+  return Buffer.concat([ u32(seconds), u32(nanoseconds) ]);
+}
+
+// A clock record under the 16-byte header at 4660 ms of uptime, its seconds 3000000000 with their top bit set, so a signed read would turn them negative, and
+// 250000000 nanoseconds, and the clock record the reader answers for it.
+const CLOCK_RECORD = ubvRecord({ longHeader: false, payload: clockPayload(3000000000, 250000000), timestamp: 0x1234, track: UBV_CLOCK });
+const CLOCK_READ: StreamItem = { kind: "clock", nanoseconds: 250000000, rate: 1000, seconds: 3000000000, timestamp: 0x1234 };
+
+// A clock record under the 16-byte header whose nanoseconds count is a second and 7 ns, a record of track 2048 under the 20-byte header, one of track 77 under
+// the 16-byte header, and an empty one of track 512 under the 16-byte header, 20 bytes, the shortest record and exactly the longest header's length: none is a
+// record the reader can use, so each is read past.
+const MALFORMED_CLOCK_RECORD = ubvRecord({ longHeader: false, payload: Buffer.from([ 0, 0, 0, 0, 0x3b, 0x9a, 0xca, 0x07 ]), timestamp: 0x1234, track: UBV_CLOCK });
 const UNKNOWN_RECORD = ubvRecord({ payload: Buffer.from([ 9, 8, 7, 6, 5 ]), timestamp: 5, track: 2048 });
 const UNKNOWN_SHORT_RECORD = ubvRecord({ longHeader: false, payload: Buffer.from([ 1, 2 ]), track: 77 });
 const EMPTY_RECORD = ubvRecord({ longHeader: false, payload: Buffer.alloc(0), track: 512 });
@@ -46,10 +59,10 @@ const EMPTY_RECORD = ubvRecord({ longHeader: false, payload: Buffer.alloc(0), tr
 const SLICE_PAYLOAD = lengthPrefixed(h264Unit(H264_NON_IDR, Buffer.from([ 0x9a, 0x02 ])));
 const SLICE_RECORD = ubvRecord({ code: 0xabcdef, kind: 0x5a, payload: SLICE_PAYLOAD, timestamp: 360010800, track: UBV_H264 });
 
-// A stream mixing every record above, and the frames it yields.
-const STREAM = Buffer.concat([ CLOCK_RECORD, H264_RECORD, H265_RECORD, UNKNOWN_RECORD, AV1_RECORD, AAC_RECORD, EMPTY_RECORD, OPUS_RECORD, UNKNOWN_SHORT_RECORD,
-  SLICE_RECORD ]);
-const STREAM_FRAMES: MediaFrame[] = [ H264_READ, H265_READ, AV1_READ, AAC_READ, OPUS_READ,
+// A stream mixing every record above, and the clock record and the frames it yields.
+const STREAM = Buffer.concat([ CLOCK_RECORD, H264_RECORD, H265_RECORD, UNKNOWN_RECORD, AV1_RECORD, AAC_RECORD, EMPTY_RECORD, MALFORMED_CLOCK_RECORD, OPUS_RECORD,
+  UNKNOWN_SHORT_RECORD, SLICE_RECORD ]);
+const STREAM_FRAMES: StreamItem[] = [ CLOCK_READ, H264_READ, H265_READ, AV1_READ, AAC_READ, OPUS_READ,
   { codec: "h264", data: SLICE_PAYLOAD, keyframe: false, kind: "video", rate: 90000, timestamp: 360010800 } ];
 
 describe("UbvReader", () => {
@@ -60,12 +73,36 @@ describe("UbvReader", () => {
       [ H264_READ, H265_READ, AV1_READ, AAC_READ, OPUS_READ ]);
   });
 
-  test("the clock and a track outside the vocabulary yield nothing, under either header", () => {
+  test("a malformed clock and a track outside the vocabulary yield nothing, under either header", () => {
 
     const reader = new UbvReader();
 
-    assert.deepEqual(reader.push(Buffer.concat([ CLOCK_RECORD, UNKNOWN_RECORD, UNKNOWN_SHORT_RECORD ])), []);
+    assert.deepEqual(reader.push(Buffer.concat([ MALFORMED_CLOCK_RECORD, UNKNOWN_RECORD, UNKNOWN_SHORT_RECORD ])), []);
     assert.deepEqual(reader.push(STREAM), STREAM_FRAMES);
+  });
+
+  test("a clock record reads as its wall clock under either header, in record order among the frames, its seconds read unsigned", () => {
+
+    // A clock under the 16-byte header, a frame, then a clock under the 20-byte header past 2 ** 32 ms of uptime, its seconds 4294967295 and its nanoseconds the
+    // last count below a second.
+    const items = new UbvReader().push(Buffer.concat([ CLOCK_RECORD, OPUS_RECORD,
+      ubvRecord({ payload: clockPayload(4294967295, 999999999), timestamp: (2 ** 32) + 5000, track: UBV_CLOCK }) ]));
+
+    assert.deepEqual(items, [ CLOCK_READ, OPUS_READ, { kind: "clock", nanoseconds: 999999999, rate: 1000, seconds: 4294967295, timestamp: (2 ** 32) + 5000 } ]);
+  });
+
+  test("a clock payload of another length, or a nanoseconds count of a second or more, yields nothing, under either header", () => {
+
+    // Payloads of 0, 4, 7 and 12 bytes, then eight-byte payloads whose nanoseconds count is one second exactly and 2 ** 32 - 1, the top bit set, so a signed read
+    // would turn it negative and below a second.
+    const payloads = [ Buffer.alloc(0), u32(1000), Buffer.alloc(7, 1), Buffer.concat([ clockPayload(1000, 0), u32(0) ]), clockPayload(1000, 1000000000),
+      clockPayload(1000, 4294967295) ];
+
+    for(const longHeader of [ false, true ]) {
+
+      assert.deepEqual(new UbvReader().push(Buffer.concat(payloads.map((payload) => ubvRecord({ longHeader, payload, timestamp: 77, track: UBV_CLOCK })))), [],
+        String(longHeader));
+    }
   });
 
   test("a timestamp reads its high 32 bits above its low 32 bits", () => {
@@ -110,19 +147,20 @@ describe("UbvReader", () => {
     const packets = [ 7, 8, 9, 10 ].map((length) => opusPacket({ config: 3, payload: Buffer.alloc(length, length), stereo: true }));
     const frames = new UbvReader().push(Buffer.concat(packets.map((payload, index) => ubvRecord({ payload, timestamp: 96000 + (index * 1920), track: UBV_OPUS }))));
 
-    assert.deepEqual(frames.map(({ data }) => data), packets);
+    assert.deepEqual(frames.map((frame) => (frame.kind === "clock") ? undefined : frame.data), packets);
     assert.deepEqual(frames.map(({ timestamp }) => timestamp), [ 96000, 97920, 99840, 101760 ]);
   });
 
   test("a record whole within a chunk yields its payload as a view into the chunk, at the payload's offset", () => {
 
-    // The stream sits 7 bytes into a larger buffer and is handed over as a plain Uint8Array, so the view must count from the chunk's own offset.
+    // The stream, a clock record and then an H.264 record, sits 7 bytes into a larger buffer and is handed over as a plain Uint8Array, so the H.264 frame's view
+    // must count from the chunk's own offset.
     const backing = Buffer.alloc(7 + CLOCK_RECORD.length + H264_RECORD.length);
 
     Buffer.concat([ CLOCK_RECORD, H264_RECORD ]).copy(backing, 7);
 
     const chunk = new Uint8Array(backing.buffer, backing.byteOffset + 7, backing.length - 7);
-    const [frame] = new UbvReader().push(chunk);
+    const frame = new UbvReader().push(chunk).at(1);
 
     assert.ok(frame?.kind === "video");
     assert.equal(frame.data.buffer, chunk.buffer);
@@ -146,7 +184,7 @@ describe("UbvReader across chunks", () => {
   test("a stream fed a byte at a time yields the frames the whole stream yields", () => {
 
     const reader = new UbvReader();
-    const frames: MediaFrame[] = [];
+    const frames: StreamItem[] = [];
 
     for(let offset = 0; offset < STREAM.length; offset++) {
 
@@ -163,7 +201,7 @@ describe("UbvReader across chunks", () => {
       ubvRecord({ longHeader: false, payload: AAC_PAYLOAD, timestamp: 192000040, track: UBV_AAC }),
       ubvRecord({ payload: SLICE_PAYLOAD, timestamp: 4294974496, track: UBV_H264 }),
       ubvRecord({ longHeader: false, payload: OPUS_PAYLOAD, timestamp: 192001440, track: UBV_OPUS }) ]);
-    const expected: MediaFrame[] = [ { ...H264_READ, timestamp: 4294970896 }, AAC_READ,
+    const expected: StreamItem[] = [ CLOCK_READ, { ...H264_READ, timestamp: 4294970896 }, AAC_READ,
       { codec: "h264", data: SLICE_PAYLOAD, keyframe: false, kind: "video", rate: 90000, timestamp: 4294974496 }, OPUS_READ ];
 
     assert.deepEqual(new UbvReader().push(stream), expected);

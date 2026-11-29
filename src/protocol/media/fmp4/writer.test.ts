@@ -1,16 +1,16 @@
 /* Copyright(C) 2019-2026, HJD (https://github.com/hjdhjd). All rights reserved.
  *
  * writer.test.ts: Tests for the fMP4 writer - the init each stream writes and its fields, every sample read back in sample form, the one timeline and its exact
- * conversions, the segment close, the restarts on a video or audio change, the parameter sets a frame may repeat or change, the drops, the bounds, and the one
- * allocation behind each segment.
+ * conversions, the segment close, the restarts on a video or audio change, the parameter sets a frame may repeat or change, the drops, the bounds, the one
+ * allocation behind each segment, and the wall clock a clock record puts on the segments after it.
  */
 import { AV1_FRAME, H264_IDR, H264_NON_IDR, H265_IDR_W_RADL, H265_TRAIL_R, adtsFrame, av1SequenceHeader, h264Pps, h264Sps, h264Unit, h265Pps, h265Sps, h265Unit,
   h265Vps, lengthPrefixed, obu, opusPacket, temporalDelimiter } from "../codecs/codecs.helpers.ts";
-import type { AudioFrame, MediaFrame, VideoFrame } from "../frames.ts";
+import type { AudioFrame, ClockSync, MediaFrame, StreamItem, VideoFrame } from "../frames.ts";
 import type { Av1SequenceHeaderFields, H264SpsFields, H265SpsFields } from "../codecs/codecs.helpers.ts";
 import type { LivestreamAudioCodec, LivestreamVideoCodec } from "../codecs/codecs.ts";
 import { audioFrame, readFragment, videoFrame } from "./writer.helpers.ts";
-import { box, fixed16, fullBox, u16, u32 } from "../boxes.ts";
+import { box, children, fixed16, fullBox, u16, u32 } from "../boxes.ts";
 import { describe, test } from "node:test";
 import type { Fmp4Segment } from "./writer.ts";
 import { Fmp4Writer } from "./writer.ts";
@@ -128,12 +128,12 @@ function sound(ticks: number, data = aac([0x11])): AudioFrame {
   return audioFrame("aac", data, { rate: 48000, timestamp: AUDIO_ORIGIN + ticks });
 }
 
-// Every frame pushed through one writer in order, and every segment the pushes answer.
-function write(frames: readonly MediaFrame[], segmentLength = 100): Fmp4Segment[] {
+// Every frame and clock record pushed through one writer in order, and every segment the pushes answer.
+function write(items: readonly StreamItem[], segmentLength = 100): Fmp4Segment[] {
 
   const writer = new Fmp4Writer({ segmentLength });
 
-  return frames.flatMap((frame) => writer.push(frame));
+  return items.flatMap((item) => writer.push(item));
 }
 
 // The kind of each segment, in order.
@@ -481,6 +481,185 @@ describe("Fmp4Writer segments", () => {
     assert.equal(media.mdat.byteOffset, media.moof.length);
     assert.equal(media.mdat.length, media.data.length - media.moof.length);
     assert.equal(media.mdat.toString("latin1", 4, 8), "mdat");
+  });
+});
+
+// Wall clocks.
+
+// The wall clock the rows below state, Unix second 1800000000, and the origin's camera time in milliseconds: 180000000 ticks on the 90 kHz clock is 2000000 ms.
+const WALL_SECONDS = 1800000000;
+const ORIGIN_MS = 2000000;
+
+// A clock record: the camera's wall clock, `seconds` since the Unix epoch and `nanoseconds` past them, at `uptime` milliseconds on the camera's clock.
+function clock(opts: { nanoseconds?: number; seconds?: number; uptime: number }): ClockSync {
+
+  const { nanoseconds = 0, seconds = WALL_SECONDS, uptime } = opts;
+
+  return { kind: "clock", nanoseconds, rate: 1000, seconds, timestamp: uptime };
+}
+
+// The NTP timestamp of a wall time stated in nanoseconds since the Unix epoch: whole seconds since 1900, 2208988800 more than since 1970, modulo 2 ** 32, and the
+// nanoseconds past them as a fraction of a second in units of 2 ** -32, rounded down.
+function ntp(unixNanoseconds: bigint): { ntpFraction: number; ntpSeconds: number } {
+
+  const seconds = unixNanoseconds / 1000000000n;
+
+  return { ntpFraction: Number(((unixNanoseconds - (seconds * 1000000000n)) << 32n) / 1000000000n), ntpSeconds: Number((seconds + 2208988800n) % (2n ** 32n)) };
+}
+
+// A wall time stated in nanoseconds since the Unix epoch, from whole seconds and a millisecond offset.
+function wallTime(seconds: number, milliseconds: number): bigint {
+
+  return (BigInt(seconds) * 1000000000n) + (BigInt(milliseconds) * 1000000n);
+}
+
+// The NTP timestamp each media segment's prft carries, or undefined where it carries none.
+function ntpTimes(segments: readonly Fmp4Segment[]): ({ ntpFraction: number; ntpSeconds: number } | undefined)[] {
+
+  return fragments(segments).map(({ prft }) => (prft === undefined) ? undefined : { ntpFraction: prft.ntpFraction, ntpSeconds: prft.ntpSeconds });
+}
+
+// The media segments among segments.
+function mediaSegments(segments: readonly Fmp4Segment[]): Extract<Fmp4Segment, { type: "media" }>[] {
+
+  return segments.flatMap((segment) => (segment.type === "media") ? [segment] : []);
+}
+
+describe("Fmp4Writer wall clock", () => {
+
+  test("a writer that reads no clock record writes no prft, every segment its moof and its mdat", () => {
+
+    const read = fragments(write(stream({ audio: [ 1, 2, 3, 4, 5, 6, 7 ].map((byte) => aac([byte])), codec: "h264", deltas: [ 1, 2, 3, 4, 5, 6 ].map(() => H264_DELTA),
+      key: H264_KEY })));
+
+    assert.deepEqual(read.map(({ boxes, prft }) => ({ boxes, prft })), [ { boxes: [ "moof", "mdat" ], prft: undefined },
+      { boxes: [ "moof", "mdat" ], prft: undefined } ]);
+  });
+
+  test("a clock record before the first keyframe puts a prft on the first segment, ahead of its moof, at version 1 with flags 0 on the video track", () => {
+
+    // The clock reads the wall second at the origin's own camera time, so the first sample sits on the second exactly.
+    const read = fragments(write([ clock({ uptime: ORIGIN_MS }), key(0), delta(3600), delta(7200), delta(10800) ]));
+
+    assert.deepEqual(read.map(({ boxes, prft }) => ({ boxes, prft })), [{ boxes: [ "prft", "moof", "mdat" ], prft: { flags: 0, mediaTime: 0, ntpFraction: 0,
+      ntpSeconds: WALL_SECONDS + 2208988800, trackId: 1, version: 1 } }]);
+  });
+
+  test("the NTP timestamp moves the clock's wall time by the first sample's camera time less the clock's uptime, for a sample after the clock's instant", () => {
+
+    // A wall time 3 ms past the second at an uptime 750 ms before the origin: the first sample, at the origin, is 753 ms past the second. Its fraction,
+    // 3234110373.888 units, rounds down.
+    const segments = write([ clock({ nanoseconds: 3000000, uptime: ORIGIN_MS - 750 }), key(0), delta(3600), delta(7200), delta(10800) ]);
+
+    assert.deepEqual(ntpTimes(segments), [ntp(wallTime(WALL_SECONDS, 753))]);
+    assert.deepEqual(ntpTimes(segments), [{ ntpFraction: 3234110373, ntpSeconds: WALL_SECONDS + 2208988800 }]);
+  });
+
+  test("the NTP timestamp of a sample before the clock's instant borrows across the wall clock's second", () => {
+
+    // A wall time 5 ms past the second at an uptime 50 ms past the origin: the first sample is 45 ms before that second, so the timestamp lands 955 ms into the
+    // second before it. Its fraction, 4101693767.68 units, rounds down.
+    const segments = write([ clock({ nanoseconds: 5000000, uptime: ORIGIN_MS + 50 }), key(0), delta(3600), delta(7200), delta(10800) ]);
+
+    assert.deepEqual(ntpTimes(segments), [ntp(wallTime(WALL_SECONDS, -45))]);
+    assert.deepEqual(ntpTimes(segments), [{ ntpFraction: 4101693767, ntpSeconds: WALL_SECONDS - 1 + 2208988800 }]);
+  });
+
+  test("the NTP timestamp of a sample a fraction of a millisecond from the clock's instant is exact below the nanosecond", () => {
+
+    // The first sample, 2 ticks past the origin, is 22222.2 ns past it and the clock's instant 1 ms past it, so the sample sits 977777.7 ns before the wall second,
+    // 999022222.2 ns into the second before it. Its fraction, 4290767772.421 units, rounds down; a wall time rounded to whole nanoseconds lands on another unit.
+    const segments = write([ clock({ uptime: ORIGIN_MS + 1 }), key(2), delta(3602), delta(7202), delta(10802) ]);
+
+    assert.deepEqual(ntpTimes(segments), [{ ntpFraction: 4290767772, ntpSeconds: WALL_SECONDS - 1 + 2208988800 }]);
+  });
+
+  test("a prft's media time is its segment's video tfdt", () => {
+
+    const read = fragments(write([ clock({ uptime: ORIGIN_MS }), ...stream({ audio: [ 1, 2, 3, 4, 5, 6, 7 ].map((byte) => aac([byte])), codec: "h264",
+      deltas: [ 1, 2, 3, 4, 5, 6 ].map(() => H264_DELTA), key: H264_KEY }) ]));
+
+    assert.deepEqual(read.map(({ prft, tracks }) => ({ mediaTime: prft?.mediaTime, tfdt: tracks[0]?.decodeTime })), [ { mediaTime: 0, tfdt: 0 },
+      { mediaTime: 10800, tfdt: 10800 } ]);
+  });
+
+  test("a later clock record re-anchors the segments after it, and a clock record answers no segment before the first keyframe or after it", () => {
+
+    // The second clock steps the wall clock 4.9 s ahead of the first: the second segment's first sample, 120 ms past the origin, is 20 ms past its second. It
+    // arrives while the open segment holds a sample, which it neither closes nor drops.
+    const writer = new Fmp4Writer({ segmentLength: 100 });
+    const answers = [ clock({ uptime: ORIGIN_MS }), key(0), delta(3600), delta(7200), delta(10800), delta(14400),
+      clock({ seconds: WALL_SECONDS + 5, uptime: ORIGIN_MS + 100 }), delta(18000), delta(21600) ].map((item) => writer.push(item));
+
+    assert.deepEqual(answers.map(kinds), [ [], [], [], [], [ "init", "media" ], [], [], [], ["media"] ]);
+    assert.deepEqual(ntpTimes(answers.flat()), [ ntp(wallTime(WALL_SECONDS, 0)), ntp(wallTime(WALL_SECONDS + 5, 20)) ]);
+  });
+
+  test("a clock uptime past its 32-bit wrap unwraps against a sample before the wrap", () => {
+
+    // The origin sits 50 ms before 2 ** 32 ms of camera time, its timestamp past 32 bits on the 90 kHz clock, and the clock reads 100 ms, 100 ms past the wrap:
+    // the clock's instant is 150 ms after the first sample, not 2 ** 32 ms before it.
+    const origin = ((2 ** 32) - 50) * 90;
+    const frames = [ 0, 3600, 7200, 10800 ].map((ticks) => videoFrame("h264", (ticks === 0) ? H264_KEY : H264_DELTA, { keyframe: ticks === 0,
+      timestamp: origin + ticks }));
+
+    assert.deepEqual(ntpTimes(write([ clock({ uptime: 100 }), ...frames ])), [ntp(wallTime(WALL_SECONDS, -150))]);
+  });
+
+  test("a clock past the NTP era's end, Unix second 2085978496, writes NTP seconds modulo 2 ** 32", () => {
+
+    // Unix second 2085978506 is NTP second 2 ** 32 + 10.
+    assert.deepEqual(ntpTimes(write([ clock({ seconds: 2085978506, uptime: ORIGIN_MS }), key(0), delta(3600), delta(7200), delta(10800) ])),
+      [{ ntpFraction: 0, ntpSeconds: 10 }]);
+  });
+
+  test("an init carries no prft, each init the same bytes it is without a clock record", () => {
+
+    // A Main keyframe at 10800 ticks and a High keyframe at 18000 each start an init, at a length of 1000 ms that no step reaches.
+    const frames = [ key(0), delta(3600), delta(7200), key(10800, MAIN_KEY), delta(14400), key(18000) ];
+    const written = inits(write([ clock({ uptime: ORIGIN_MS }), ...frames ], 1000));
+
+    assert.equal(written.length, 2);
+    assert.deepEqual(written.map(({ data }) => [...children(data, { end: data.length, start: 0 })].map(({ type }) => type)), [ [ "ftyp", "moov" ],
+      [ "ftyp", "moov" ] ]);
+    assert.ok(written.every(({ data }) => !data.includes("prft")));
+    assert.deepEqual(written, inits(write(frames, 1000)));
+  });
+
+  test("a new init's segments keep carrying a prft from the clock record held across the restart", () => {
+
+    // The Main keyframe at 10800 ticks, 120 ms past the origin, starts the second init, whose segment the High keyframe closes.
+    const segments = write([ clock({ uptime: ORIGIN_MS }), key(0), delta(3600), delta(7200), key(10800, MAIN_KEY), delta(14400), key(18000) ], 1000);
+
+    assert.deepEqual(kinds(segments), [ "init", "media", "init", "media" ]);
+    assert.deepEqual(ntpTimes(segments), [ ntp(wallTime(WALL_SECONDS, 0)), ntp(wallTime(WALL_SECONDS, 120)) ]);
+  });
+
+  test("a prft opens the segment's one allocation, and the bytes past it, its moof and its mdat are those the stream writes without a clock record", () => {
+
+    const frames = stream({ audio: [ 1, 2, 3, 4, 5, 6, 7 ].map((byte) => aac([byte])), codec: "h264", deltas: [ 1, 2, 3, 4, 5, 6 ].map(() => H264_DELTA),
+      key: H264_KEY });
+    const anchored = mediaSegments(write([ clock({ uptime: ORIGIN_MS }), ...frames ]));
+    const plain = mediaSegments(write(frames));
+
+    assert.equal(anchored.length, 2);
+    assert.equal(plain.length, 2);
+
+    for(const [ index, segment ] of anchored.entries()) {
+
+      const without = plain[index];
+
+      assert.ok(without);
+      assert.deepEqual(segment.data.subarray(32), without.data);
+      assert.deepEqual(segment.moof, without.moof);
+      assert.deepEqual(segment.mdat, without.mdat);
+      assert.equal(segment.moof.buffer, segment.data.buffer);
+      assert.equal(segment.moof.byteOffset, 32);
+      assert.equal(segment.mdat.buffer, segment.data.buffer);
+      assert.equal(segment.mdat.byteOffset, 32 + segment.moof.length);
+      assert.equal(segment.data.byteOffset, 0);
+      assert.equal(segment.data.buffer.byteLength, segment.data.length);
+    }
   });
 });
 

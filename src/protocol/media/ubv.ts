@@ -1,11 +1,11 @@
 /* Copyright(C) 2019-2026, HJD (https://github.com/hjdhjd). All rights reserved.
  *
- * ubv.ts: The UBV reader - a livestream's record stream, read incrementally into media frames.
+ * ubv.ts: The UBV reader - a livestream's record stream, read incrementally into media frames and clock records.
  */
 
 /**
- * The UBV reader: a livestream's record stream, read incrementally into media frames. This module is Layer 1: no I/O, no time, no side effects - bytes in, frames
- * out, or a {@link ProtectProtocolError} naming the fault.
+ * The UBV reader: a livestream's record stream, read incrementally into media frames and clock records. This module is Layer 1: no I/O, no time, no side
+ * effects - bytes in, frames and clock records out, or a {@link ProtectProtocolError} naming the fault.
  *
  * The stream is a run of records, each a header, its payload padded with zero bytes to a four-byte boundary, and a 32-bit trailer counting the header and the padded
  * payload. A record's header is 20 bytes when its timestamp is 64 bits wide, or 16 when it is 32 bits wide:
@@ -31,23 +31,26 @@
  * | 1002    | an Opus packet                                  | 48000                                              |
  * | 1003    | an HEVC frame                                   | 90000                                              |
  * | 1004    | an AV1 temporal unit                            | 90000                                              |
- * | `da7e`  | the stream's clock                              |                                                    |
+ * | `da7e`  | the wall clock: Unix seconds, then nanoseconds  | 1000, the camera's uptime in milliseconds          |
  *
- * The clock and every track outside this vocabulary are read past and yield nothing, so a track the stream adds never ends it. Either header carries the timestamp a
- * frame needs, so a media record is read under either: one stream can carry tracks under each, and a track's records can move from one header to the other.
+ * A clock record yields a {@link ClockSync}: its payload is eight bytes, the camera's wall clock as 32-bit Unix seconds and then the 32-bit nanoseconds past them,
+ * each unsigned, at the instant its timestamp names. A clock payload of another length, or one whose nanoseconds count reaches a second, is one the reader cannot
+ * use, and it is read past and yields nothing, as is every track outside this vocabulary, so a track the stream adds never ends it. Either header carries the
+ * timestamp a frame or a clock record needs, so each is read under either: one stream can carry tracks under each, and a track's records can move from one header
+ * to the other.
  *
- * The reader is fed the stream in chunks cut anywhere, and answers the frames each chunk completes. A record whole within a chunk yields a frame that is a view into
- * that chunk. A record a chunk's end cuts is joined into one buffer, allocated once its length is known, and its frame is a view into that buffer; a header a chunk's
- * end cuts before its length can be read is held, as a copy of its few bytes, until the next chunk completes it. A record's structure is checked as it is read: a
- * record that does not open with the marker, declares a payload past any frame a camera sends, or ends in a trailer other than its length is refused. There is no
- * resynchronization, because a stream that has lost its framing cannot be trusted again.
+ * The reader is fed the stream in chunks cut anywhere, and answers the frames and clock records each chunk completes. A record whole within a chunk yields a frame
+ * that is a view into that chunk. A record a chunk's end cuts is joined into one buffer, allocated once its length is known, and its frame is a view into that
+ * buffer; a header a chunk's end cuts before its length can be read is held, as a copy of its few bytes, until the next chunk completes it. A record's structure is
+ * checked as it is read: a record that does not open with the marker, declares a payload past any frame a camera sends, or ends in a trailer other than its length
+ * is refused. There is no resynchronization, because a stream that has lost its framing cannot be trusted again.
  *
  * @module ProtectUbv
  */
 import type { LivestreamAudioCodec, LivestreamVideoCodec } from "./codecs/codecs.ts";
-import type { MediaFrame } from "./frames.ts";
 import { OPUS_DECODE_RATE } from "./codecs/opus.ts";
 import { ProtectProtocolError } from "../../shared/errors.ts";
+import type { StreamItem } from "./frames.ts";
 import { asBuffer } from "../buffer.ts";
 import { readAdtsHeader } from "./codecs/aac.ts";
 import { readUInt64 } from "./boxes.ts";
@@ -89,17 +92,34 @@ const UBV_PAYLOAD_LIMIT = 16777216;
 // The clock every video track counts its timestamps at.
 const VIDEO_CLOCK_RATE = 90000;
 
-// What a media track carries: the codec of its frames, and whether they are video or audio.
-type TrackFormat = { readonly codec: LivestreamAudioCodec; readonly kind: "audio" } | { readonly codec: LivestreamVideoCodec; readonly kind: "video" };
+// The clock a clock record's timestamp counts at, the camera's uptime in milliseconds.
+const CLOCK_RECORD_RATE = 1000;
 
-// The tracks the reader yields frames for. The clock track and every other id are absent, so their records are read past.
+// A clock record's payload: its length, and its fields at fixed offsets, the Unix seconds and then the nanoseconds past them, each 32 bits.
+const CLOCK_PAYLOAD_SIZE = 8;
+
+const ClockOffset = {
+
+  NANOSECONDS: 4,
+  SECONDS: 0
+} as const;
+
+// A second in nanoseconds, which a clock record's nanoseconds count stays below.
+const NANOSECONDS_PER_SECOND = 1000000000;
+
+// What a track carries: a media track the codec of its frames and whether they are video or audio, and the clock track the camera's wall clock.
+type TrackFormat = { readonly codec: LivestreamAudioCodec; readonly kind: "audio" } | { readonly kind: "clock" } |
+  { readonly codec: LivestreamVideoCodec; readonly kind: "video" };
+
+// The tracks the reader yields an item for: each media track and the clock. Every other id is absent, so its records are read past.
 const TRACKS: ReadonlyMap<number, TrackFormat> = new Map<number, TrackFormat>([
 
   [ 7, { codec: "h264", kind: "video" } ],
   [ 1000, { codec: "aac", kind: "audio" } ],
   [ 1002, { codec: "opus", kind: "audio" } ],
   [ 1003, { codec: "h265", kind: "video" } ],
-  [ 1004, { codec: "av1", kind: "video" } ]
+  [ 1004, { codec: "av1", kind: "video" } ],
+  [ 0xda7e, { kind: "clock" } ]
 ]);
 
 // What an earlier chunk's end cut: nothing, a header whose length could not yet be read, held as a copy of its bytes, or a record whose length was known, joined
@@ -110,9 +130,9 @@ type Cut = { readonly kind: "none" } | { readonly bytes: Buffer; readonly kind: 
 const NOTHING_CUT: Cut = { kind: "none" };
 
 /**
- * An incremental reader of a UBV record stream. The stream's chunks are pushed as they arrive, cut anywhere, and each push answers the frames that chunk
- * completes. One reader serves one stream, carrying a record a chunk cuts into the next chunk; after a refusal the stream's framing cannot be trusted, so its caller
- * ends the stream rather than pushing more.
+ * An incremental reader of a UBV record stream. The stream's chunks are pushed as they arrive, cut anywhere, and each push answers the frames and clock records
+ * that chunk completes. One reader serves one stream, carrying a record a chunk cuts into the next chunk; after a refusal the stream's framing cannot be trusted, so
+ * its caller ends the stream rather than pushing more.
  *
  * @category Codec
  */
@@ -121,20 +141,20 @@ export class UbvReader {
   #cut: Cut = NOTHING_CUT;
 
   /**
-   * Read the frames a chunk of the stream completes.
+   * Read the frames and clock records a chunk of the stream completes.
    *
    * @param chunk - The stream's next bytes, cut anywhere. Accepts any `Uint8Array` (a `Buffer` included) and reads it without copying.
    *
-   * @returns Every media frame the chunk completes, in record order. A frame whose record lies whole within the chunk is a view into the chunk, and one whose record
-   *   the chunk completes is a view into the buffer that record was joined into.
+   * @returns Every media frame and clock record the chunk completes, in record order. A frame whose record lies whole within the chunk is a view into the chunk, and
+   *   one whose record the chunk completes is a view into the buffer that record was joined into.
    *
    * @throws {@link ProtectProtocolError} if a record does not open with the marker, declares a payload above 16 MiB or ends in a trailer other than its length,
    *   or if an AAC record's ADTS header is malformed.
    */
-  push(chunk: Uint8Array): MediaFrame[] {
+  push(chunk: Uint8Array): StreamItem[] {
 
     const bytes = asBuffer(chunk);
-    const frames: MediaFrame[] = [];
+    const items: StreamItem[] = [];
     let offset = 0;
 
     while(offset < bytes.length) {
@@ -156,7 +176,7 @@ export class UbvReader {
         }
 
         this.#cut = NOTHING_CUT;
-        readRecord(cut.record, frames);
+        readRecord(cut.record, items);
 
         continue;
       }
@@ -178,7 +198,7 @@ export class UbvReader {
       // A record whole within the chunk is read in place.
       if((cut.kind === "none") && (length <= head.length)) {
 
-        readRecord(bytes.subarray(offset, offset + length), frames);
+        readRecord(bytes.subarray(offset, offset + length), items);
         offset += length;
 
         continue;
@@ -190,7 +210,7 @@ export class UbvReader {
       this.#cut = { filled: (cut.kind === "header") ? cut.bytes.copy(record) : 0, kind: "record", record };
     }
 
-    return frames;
+    return items;
   }
 }
 
@@ -225,8 +245,8 @@ function recordLength(head: Buffer): number | undefined {
   return headerSize + paddedSize(size) + COUNT_SIZE;
 }
 
-// Read one whole record into the frame it carries, checking its trailer first. A record of the clock or of a track outside the vocabulary yields nothing.
-function readRecord(record: Buffer, frames: MediaFrame[]): void {
+// Read one whole record into the frame or the clock record it carries, checking its trailer first. A record of a track outside the vocabulary yields nothing.
+function readRecord(record: Buffer, items: StreamItem[]): void {
 
   const flags = record.readUInt8(HeaderOffset.FLAGS);
   const headerSize = headerSizeOf(flags);
@@ -247,16 +267,42 @@ function readRecord(record: Buffer, frames: MediaFrame[]): void {
   const data = record.subarray(headerSize, headerSize + record.readUInt32BE(headerSize - COUNT_SIZE));
   const timestamp = (headerSize === LONG_HEADER_SIZE) ? readUInt64(record, HeaderOffset.TIMESTAMP) : record.readUInt32BE(HeaderOffset.TIMESTAMP);
 
+  if(track.kind === "clock") {
+
+    readClock(data, timestamp, items);
+
+    return;
+  }
+
   if(track.kind === "video") {
 
-    frames.push({ codec: track.codec, data, keyframe: (flags & RecordFlag.KEYFRAME) !== 0, kind: "video", rate: VIDEO_CLOCK_RATE, timestamp });
+    items.push({ codec: track.codec, data, keyframe: (flags & RecordFlag.KEYFRAME) !== 0, kind: "video", rate: VIDEO_CLOCK_RATE, timestamp });
 
     return;
   }
 
   // An Opus track counts at the rate Opus decodes at, and an AAC track at the sampling frequency each frame's ADTS header names, which also refuses a malformed
   // header.
-  frames.push({ codec: track.codec, data, kind: "audio", rate: (track.codec === "aac") ? readAdtsHeader(data).sampleRate : OPUS_DECODE_RATE, timestamp });
+  items.push({ codec: track.codec, data, kind: "audio", rate: (track.codec === "aac") ? readAdtsHeader(data).sampleRate : OPUS_DECODE_RATE, timestamp });
+}
+
+// Read a clock record's payload into the wall clock it states at the record's timestamp. A payload of another length, or a nanoseconds count that reaches a second,
+// is one the reader cannot use, and yields nothing rather than ending the stream.
+function readClock(data: Buffer, timestamp: number, items: StreamItem[]): void {
+
+  if(data.length !== CLOCK_PAYLOAD_SIZE) {
+
+    return;
+  }
+
+  const nanoseconds = data.readUInt32BE(ClockOffset.NANOSECONDS);
+
+  if(nanoseconds >= NANOSECONDS_PER_SECOND) {
+
+    return;
+  }
+
+  items.push({ kind: "clock", nanoseconds, rate: CLOCK_RECORD_RATE, seconds: data.readUInt32BE(ClockOffset.SECONDS), timestamp });
 }
 
 // The header length a record's flags select.

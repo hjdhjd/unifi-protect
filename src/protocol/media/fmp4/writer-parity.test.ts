@@ -3,15 +3,16 @@
  * writer-parity.test.ts: Differential tests reading the fMP4 writer's output through homebridge-plugin-utils' own fMP4 readers, the ones a livestream's
  * consumer reads an init and its segments with. The library takes no runtime dependency on that package, so this suite holds the writer to those readers: from a
  * written init and its segments they answer the video track and its timescale, whether the stream has audio, a keyframe at the sample that carries one, and one
- * piece per video sample with its size and its duration.
+ * piece per video sample with its size and its duration, a segment opening with a `prft` read as the same segment without one.
  */
+import type { ClockSync, MediaFrame, StreamItem } from "../frames.ts";
 import { H264_IDR, H264_NON_IDR, adtsFrame, h264Pps, h264Sps, h264Unit, lengthPrefixed } from "../codecs/codecs.helpers.ts";
 import { audioFrame, videoFrame } from "./writer.helpers.ts";
 import { describe, test } from "node:test";
 import { findKeyframe, findVideoTrack, hasAudioTrack, splitVideoFrames, startsWithKeyframe } from "homebridge-plugin-utils";
 import { Fmp4Writer } from "./writer.ts";
-import type { MediaFrame } from "../frames.ts";
 import assert from "node:assert/strict";
+import { findChild } from "../boxes.ts";
 
 // An H.264 High (profile 100) stream at level 3.1 (31), 4:2:0 at 8 bits, 80 by 45 macroblocks (1280 by 720): a keyframe of its SPS, its PPS and an IDR slice, and a
 // frame of one slice, each slice's payload a stated value.
@@ -40,11 +41,15 @@ function stream(audio: boolean): MediaFrame[] {
   return [ ...video, ...(audio ? sound : []) ].toSorted((first, second) => first.at - second.at).map(({ frame }) => frame);
 }
 
-// The init and the media segments one writer answers for a stream.
-function written(audio: boolean): { init: Buffer; media: Buffer[] } {
+// A clock record at the first keyframe's camera time, 1000000 ms, stating Unix second 1800000000.
+const CLOCK: ClockSync = { kind: "clock", nanoseconds: 0, rate: 1000, seconds: 1800000000, timestamp: 1000000 };
+
+// The init and the media segments one writer answers for a stream, led by the clock record when asked, so every media segment opens with a `prft`.
+function written(audio: boolean, clock = false): { init: Buffer; media: Buffer[] } {
 
   const writer = new Fmp4Writer({ segmentLength: 100 });
-  const segments = stream(audio).flatMap((frame) => writer.push(frame));
+  const items: StreamItem[] = clock ? [ CLOCK, ...stream(audio) ] : stream(audio);
+  const segments = items.flatMap((item) => writer.push(item));
 
   return { init: segments.find((segment) => segment.type === "init")?.data ?? Buffer.alloc(0),
     media: segments.flatMap((segment) => (segment.type === "media") ? [segment.data] : []) };
@@ -89,6 +94,36 @@ describe("fMP4 writer parity with the plugin utilities' readers", () => {
       assert.ok(pieces);
       assert.deepEqual(pieces.map(({ duration }) => duration), [ 40, 40, 40 ]);
       assert.deepEqual(pieces.slice(0, -1).map(({ bytes }) => bytes.length), [ moofSize + 8 + (sizes[0] ?? 0), sizes[1] ?? 0 ]);
+      assert.deepEqual(Buffer.concat(pieces.map(({ bytes }) => bytes)), segment);
+    }
+  });
+
+  test("a segment that opens with a prft reads through every reader as the same segment without one, its first piece carrying the prft", () => {
+
+    const plain = written(true);
+    const { init, media } = written(true, true);
+    const track = findVideoTrack(init);
+
+    assert.ok(track);
+    assert.deepEqual(init, plain.init);
+    assert.equal(media.length, 2);
+    assert.deepEqual([ ...media.map((segment) => findKeyframe(segment)), ...media.map((segment) => findKeyframe(segment, track)) ], [ 0, 1, 0, 1 ]);
+    assert.deepEqual([ ...media.map((segment) => startsWithKeyframe(segment)), ...media.map((segment) => startsWithKeyframe(segment, track)) ],
+      [ true, false, true, false ]);
+
+    for(const [ index, segment ] of media.entries()) {
+
+      const pieces = splitVideoFrames(segment, track);
+      const plainPieces = splitVideoFrames(plain.media[index] ?? Buffer.alloc(0), track);
+      const moof = findChild(segment, { end: segment.length, start: 0 }, "moof");
+
+      // The moof, found by its type, sits past the 32-byte prft, and the first piece runs from the segment's start, the prft included, through the first sample.
+      assert.ok(pieces && plainPieces && moof);
+      assert.equal(segment.toString("latin1", 4, 8), "prft");
+      assert.equal(moof.start - 8, 32);
+      assert.deepEqual(pieces.map(({ duration }) => duration), plainPieces.map(({ duration }) => duration));
+      assert.equal(pieces[0]?.bytes.length, moof.end + 8 + ((index === 0) ? KEY_SAMPLE : DELTA_SAMPLE));
+      assert.deepEqual(pieces.slice(1).map(({ bytes }) => bytes), plainPieces.slice(1).map(({ bytes }) => bytes));
       assert.deepEqual(Buffer.concat(pieces.map(({ bytes }) => bytes)), segment);
     }
   });

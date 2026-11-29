@@ -15,8 +15,9 @@
  * split across messages is reassembled, a codec-information frame labels the init that follows it, and the boxes between a `beginSegment` frame and an `endSegment`
  * frame are assembled into one media segment, carrying the decode timestamps the controller sent ahead of it when the session asked for them.
  *
- * {@link UbvIntake} reads a UBV record stream through one {@link UbvReader} into frames and writes them through one {@link Fmp4Writer} into an init and media
- * segments, so every behavior keyed on segments serves a UBV stream exactly as it serves Protect's own fMP4.
+ * {@link UbvIntake} reads a UBV record stream through one {@link UbvReader} into frames and clock records and writes them through one {@link Fmp4Writer} into an
+ * init and media segments, so every behavior keyed on segments serves a UBV stream exactly as it serves Protect's own fMP4, and its media segments carry the
+ * camera's wall clock besides.
  *
  * @module LivestreamSessionIntake
  */
@@ -318,9 +319,11 @@ export class Fmp4Intake implements LivestreamIntake {
 }
 
 /**
- * The intake for a UBV record stream. One instance serves one session's socket: its reader reads each message into frames, carrying a record a message cuts into
- * the next, and its writer writes the frames into an init and media segments. Each frame reaches the sink's `frame` as it arrives, a view of the message it came in,
- * and then the writer. The writer's init needs no copy, since no socket message holds its bytes, and its description is read once.
+ * The intake for a UBV record stream. One instance serves one session's socket: its reader reads each message into frames and clock records, carrying a record a
+ * message cuts into the next, and its writer writes them into an init and media segments. Each frame reaches the sink's `frame` as it arrives, a view of the
+ * message it came in, and then the writer. A clock record reaches the writer alone, which anchors the media segments after it to the camera's wall clock: it is no
+ * frame, so the frame rail never carries it, and it neither opens, ends nor extends a run of the other codec's audio. The writer's init needs no copy, since no
+ * socket message holds its bytes, and its description is read once.
  *
  * Audio of a codec other than the one the stream asked for is dropped before the sink and the writer. A run of it ends the stream on
  * {@link ProtectLivestreamAudioError} once a frame's timestamp lies the audio wait or more past the run's first, on that track's own clock, and a frame of the asked
@@ -358,7 +361,8 @@ export class UbvIntake implements LivestreamIntake {
   }
 
   /**
-   * Read every frame a message completes, hand each to the sink and the writer, and hand every segment the writer answers to the sink.
+   * Read every frame and clock record a message completes, hand each frame to the sink and the writer and each clock record to the writer alone, and hand every
+   * segment the writer answers to the sink.
    *
    * @param message - The message's bytes.
    *
@@ -367,13 +371,21 @@ export class UbvIntake implements LivestreamIntake {
    */
   push(message: Buffer): void {
 
-    for(const frame of this.#reader.push(message)) {
+    for(const item of this.#reader.push(message)) {
 
-      if(frame.kind === "audio") {
+      // A clock record is no frame: the writer alone takes it, ahead of the audio filter, and it completes no segment.
+      if(item.kind === "clock") {
 
-        if(frame.codec !== this.#audio) {
+        this.#writer.push(item);
 
-          this.#dropMismatch(frame.rate, frame.timestamp);
+        continue;
+      }
+
+      if(item.kind === "audio") {
+
+        if(item.codec !== this.#audio) {
+
+          this.#dropMismatch(item.rate, item.timestamp);
 
           continue;
         }
@@ -381,9 +393,9 @@ export class UbvIntake implements LivestreamIntake {
         this.#mismatchDeadline = undefined;
       }
 
-      this.#sink.frame(frame);
+      this.#sink.frame(item);
 
-      for(const segment of this.#writer.push(frame)) {
+      for(const segment of this.#writer.push(item)) {
 
         if(segment.type === "init") {
 

@@ -1,9 +1,10 @@
 /* Copyright(C) 2019-2026, HJD (https://github.com/hjdhjd). All rights reserved.
  *
- * intake.test.ts: Tests for the UBV intake - the frames it hands its sink ahead of its writer, the audio of another codec it drops and the run of
- * it that ends the stream, and the audio wait it gives its writer when the camera sends audio. Every stream is synthetic, built through the UBV and codec builders.
+ * intake.test.ts: Tests for the UBV intake - the frames it hands its sink ahead of its writer, the clock records it hands its writer alone, the audio of another
+ * codec it drops and the run of it that ends the stream, and the audio wait it gives its writer when the camera sends audio. Every stream is synthetic, built
+ * through the UBV and codec builders.
  */
-import { UBV_AAC, ubvRecord } from "../protocol/media/ubv.helpers.ts";
+import { UBV_AAC, UBV_CLOCK, ubvRecord } from "../protocol/media/ubv.helpers.ts";
 import { describe, test } from "node:test";
 import { ubvAudio, ubvOpening, ubvVideo } from "./session.helpers.ts";
 import type { LivestreamInit } from "../protocol/media/fmp4/init-segment.ts";
@@ -14,6 +15,8 @@ import type { Segment } from "./session.ts";
 import { UbvIntake } from "./intake.ts";
 import { adtsFrame } from "../protocol/media/codecs/codecs.helpers.ts";
 import assert from "node:assert/strict";
+import { readFragment } from "../protocol/media/fmp4/writer.helpers.ts";
+import { u32 } from "../protocol/media/boxes.ts";
 
 // A sink that records what an intake hands it: every frame, every init and every media segment, each in the order it arrived, and the kind of each call in one
 // ordered list across the three.
@@ -50,6 +53,12 @@ function slowAac(ticks: number): Buffer {
 
   return ubvRecord({ payload: adtsFrame({ channelConfiguration: 1, objectType: 2, payload: Buffer.from([0x2c]), samplingFrequencyIndex: 8 }), timestamp: ticks,
     track: UBV_AAC });
+}
+
+// A UBV clock record under the 16-byte header stating Unix second 1800000000, no nanoseconds past it, at `uptime` milliseconds of the camera's uptime.
+function clockRecord(uptime: number): Buffer {
+
+  return ubvRecord({ longHeader: false, payload: Buffer.concat([ u32(1800000000), u32(0) ]), timestamp: uptime, track: UBV_CLOCK });
 }
 
 describe("UbvIntake", () => {
@@ -103,6 +112,44 @@ describe("UbvIntake", () => {
 
     assert.deepEqual(frames.map(({ codec }) => codec), ["opus"]);
     assert.throws(() => intake.push(slowAac(79000)), { constructor: ProtectLivestreamAudioError });
+  });
+
+  test("a clock record ahead of a run of the other codec, or inside one, leaves the run's deadline as it was", () => {
+
+    // AAC at 16000 Hz in frames 1000 ticks apart, in a stream asking for Opus, with a clock record ahead of the run and another after the frame at 24000: neither
+    // opens nor moves the run, so the deadline stays 48000 ticks past the run's first frame, the frame at 47000 is dropped and the frame at 48000 ends the stream.
+    const { calls, sink } = collector();
+    const intake = new UbvIntake({ audio: "opus", audioExpected: true, segmentLength: 100, sink });
+
+    intake.push(clockRecord(1500));
+
+    for(let ticks = 0; ticks <= 47000; ticks += 1000) {
+
+      intake.push(slowAac(ticks));
+
+      if(ticks === 24000) {
+
+        intake.push(clockRecord(1500));
+      }
+    }
+
+    assert.deepEqual(calls, []);
+    assert.throws(() => intake.push(slowAac(48000)), { constructor: ProtectLivestreamAudioError });
+  });
+
+  test("a clock record adds no sink call and reaches the writer, whose segments after it carry its prft", () => {
+
+    // A clock record at the keyframe's own instant, ahead of video alone: the four frames reach the frame rail, the fourth completes the init and the first media
+    // segment, and that segment's prft states the clock's wall second at its first sample.
+    const { calls, frames, media, sink } = collector();
+    const intake = new UbvIntake({ audio: "aac", audioExpected: false, segmentLength: 100, sink });
+
+    intake.push(Buffer.concat([ clockRecord(0), ubvOpening(null) ]));
+
+    assert.deepEqual(calls, [ "frame", "frame", "frame", "frame", "init", "media" ]);
+    assert.deepEqual(frames.map(({ kind }) => kind), [ "video", "video", "video", "video" ]);
+    assert.deepEqual(media.map(({ data }) => readFragment(data).prft), [{ flags: 0, mediaTime: 0, ntpFraction: 0, ntpSeconds: 1800000000 + 2208988800, trackId: 1,
+      version: 1 }]);
   });
 
   test("a stream that expects audio and receives none streams video alone, its first segment closing at the wait's length and every later one at the " +

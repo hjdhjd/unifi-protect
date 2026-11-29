@@ -1,11 +1,11 @@
 /* Copyright(C) 2019-2026, HJD (https://github.com/hjdhjd). All rights reserved.
  *
- * writer.ts: The fMP4 writer - a livestream's media frames in, an init segment and media segments out, on one timeline.
+ * writer.ts: The fMP4 writer - a livestream's media frames and clock records in, an init segment and media segments out, on one timeline.
  */
 
 /**
- * The fMP4 writer: a livestream's media frames in, an initialization segment and its media segments out. This module is Layer 1: no I/O, no time, no side
- * effects - frames in, segments out, or a {@link ProtectProtocolError} naming the fault.
+ * The fMP4 writer: a livestream's media frames and clock records in, an initialization segment and its media segments out. This module is Layer 1: no I/O, no
+ * time, no side effects - frames and clock records in, segments out, or a {@link ProtectProtocolError} naming the fault.
  *
  * An init describes the stream's tracks, each from the configuration its codec's reader yields:
  *
@@ -29,9 +29,10 @@
  *           stts, stsc, stsz, stco    empty, since every sample lives in a fragment
  * ```
  *
- * A media segment is one fragment, a `moof` and its `mdat`:
+ * A media segment is one fragment, a `moof` and its `mdat`, behind a `prft` once the writer holds a clock record:
  *
  * ```
+ * prft                     version 1 and flags 0: the video track's id, the wall clock at the video's first sample as NTP time, and that sample's decode time
  * moof
  *   mfhd                   the sequence number, counting from 1 at each init
  *   traf                   the video track, then the audio track when the segment holds audio
@@ -63,11 +64,17 @@
  * newest configuration learned. A video frame of another codec that is not a keyframe drops video until the next keyframe. So the first sample under every init is
  * a video keyframe, and segment boundaries move only on video.
  *
+ * A clock record states the camera's wall clock at an instant of its uptime. The writer holds the newest one for its life, across every init, and each media
+ * segment it closes while holding one opens with a `prft` mapping that wall clock onto the segment's first video sample: the clock's wall time moved by the
+ * sample's camera time less the clock's own, against the sample's decode time, which is the video `tfdt`. A camera sends one as it attaches and one ahead of
+ * every keyframe, so the latest is never older than the last keyframe, and the segment that keyframe's arrival closes began before the clock's instant, a
+ * negative offset. A clock record completes no segment, a segment closed before the first one carries no `prft`, and no init ever does.
+ *
  * @module ProtectFmp4Writer
  */
 import { AUDIO_FORMATS, VIDEO_FORMATS } from "../codecs/codecs.ts";
 import type { AudioConfiguration, LivestreamAudioCodec, LivestreamVideoCodec, VideoConfiguration, VideoFrameParts } from "../codecs/codecs.ts";
-import type { AudioFrame, MediaFrame, VideoFrame } from "../frames.ts";
+import type { AudioFrame, ClockSync, StreamItem, VideoFrame } from "../frames.ts";
 import { BOX_HEADER_SIZE, FULL_BOX_HEADER_SIZE, box, fixed16, fullBox, u16, u32, u8, writeBoxHeader, writeFullBoxHeader, writeUInt64 } from "../boxes.ts";
 import { DECODER_CONFIG_FIXED_SIZE, DescriptorTag, OBJECT_TYPE_MPEG4_AUDIO } from "./init-segment.ts";
 import { opusChannels, readOpusConfiguration } from "../codecs/opus.ts";
@@ -79,7 +86,8 @@ import { ProtectProtocolError } from "../../../shared/errors.ts";
 
 /**
  * One segment the writer answers. An init carries the stream's RFC 6381 label (`codec`, the video label, then a comma and the audio label when the stream has
- * audio) beside its bytes; a media segment carries its bytes with its `moof` and `mdat` as views into them.
+ * audio) beside its bytes; a media segment carries its bytes, a `prft` ahead of its `moof` once the writer holds a clock record, with its `moof` and `mdat` as
+ * views into them.
  *
  * @category Transport
  */
@@ -162,11 +170,13 @@ const SampleFlag = {
   VIDEO: 0x00010000
 } as const;
 
-// The sizes of a fragment's fixed boxes: `mfhd` holds its 32-bit sequence number, `tfhd` its 32-bit track id, `tfdt` at version 1 its 64-bit decode time, and
-// `trun` its 32-bit sample count and data offset ahead of its entries, each a 32-bit duration, size and flags.
+// The sizes of a fragment's fixed boxes: `mfhd` holds its 32-bit sequence number, `tfhd` its 32-bit track id, `tfdt` at version 1 its 64-bit decode time, `prft`
+// at version 1 its 32-bit reference track id, its 64-bit NTP timestamp and its 64-bit media time, and `trun` its 32-bit sample count and data offset ahead of its
+// entries, each a 32-bit duration, size and flags.
 const MFHD_SIZE = FULL_BOX_HEADER_SIZE + 4;
 const TFHD_SIZE = FULL_BOX_HEADER_SIZE + 4;
 const TFDT_SIZE = FULL_BOX_HEADER_SIZE + 8;
+const PRFT_SIZE = FULL_BOX_HEADER_SIZE + 20;
 const TRUN_FIXED_SIZE = FULL_BOX_HEADER_SIZE + 8;
 const TRUN_ENTRY_SIZE = 12;
 
@@ -175,6 +185,13 @@ const MAX_SAMPLE_DURATION = (2 ** 32) - 1;
 
 // A segment length counts milliseconds, and a clock ticks per second.
 const MILLISECONDS_PER_SECOND = 1000;
+
+// A clock record's 32-bit timestamp wraps at 2 ** 32 ticks.
+const TIMESTAMP_WRAP = 2 ** 32;
+
+// The seconds from NTP's epoch, 1900, to the Unix epoch, 1970, and a second in nanoseconds, in the `bigint` arithmetic of a `prft`'s NTP timestamp.
+const NTP_UNIX_OFFSET = 2208988800n;
+const NANOSECONDS_PER_SECOND = 1000000000n;
 
 // What the writer does with each video codec: split a frame into its parameter sets and its sample, and read the configuration a track is written from.
 const VIDEO_CODECS: Readonly<Record<LivestreamVideoCodec, { readonly read: (parameterSets: readonly Buffer[]) => VideoConfiguration;
@@ -230,6 +247,14 @@ interface Instant {
 
   readonly rate: number;
   readonly timestamp: number;
+}
+
+// What places a segment on the camera's wall clock: the clock record the writer holds, and the origin of the writer's timeline on the video track's clock, the one
+// its decode times count at, so the origin plus a sample's decode time is that sample's camera time.
+interface ClockAnchor {
+
+  readonly clock: ClockSync;
+  readonly origin: Instant;
 }
 
 // A video track: the configuration it is written from, the clock its timestamps count at, and copies of the parameter sets that configuration was read from.
@@ -306,15 +331,16 @@ interface TrackRun {
 }
 
 /**
- * A writer of one livestream's frames into fMP4. Frames are pushed in arrival order, and each push answers the segments that frame completes. One writer serves one
- * stream and is discarded with it, so a reconnect starts a new writer, a new origin and a new init. Nothing flushes: when the stream ends, the segment being filled
- * and each track's held frame are discarded, as a segment a socket cuts is.
+ * A writer of one livestream's frames and clock records into fMP4. Each is pushed in arrival order, and each push answers the segments it completes, which a clock
+ * record never does. One writer serves one stream and is discarded with it, so a reconnect starts a new writer, a new origin, a new init and no clock record until
+ * the stream sends one. Nothing flushes: when the stream ends, the segment being filled and each track's held frame are discarded, as a segment a socket cuts is.
  *
  * @category Codec
  */
 export class Fmp4Writer {
 
   #audio: AudioFormat | undefined;
+  #clock: ClockSync | undefined;
   #init: OpenInit | undefined;
   readonly #segmentLength: number;
 
@@ -336,27 +362,36 @@ export class Fmp4Writer {
   }
 
   /**
-   * Write a frame.
+   * Write a frame, or hold a clock record.
    *
-   * @param frame - The stream's next frame, in arrival order.
+   * @param item - The stream's next frame or clock record, in arrival order.
    *
-   * @returns The segments the frame completes, in order: none, a media segment, or an init and then the first media segment written under it.
+   * @returns The segments the item completes, in order: none, a media segment, or an init and then the first media segment written under it. A clock record
+   *   completes none.
    *
    * @throws {@link ProtectProtocolError} if the frame's payload is one its codec's reader refuses, a keyframe that opens an init carries no parameter sets its
    *   codec's reader can read, a record other than a keyframe carrying a sample carries parameter sets of the open init's codec that the init was not read from,
    *   a frame's timestamp does not step forward from its track's previous frame by a duration a sample can state, or an init would be written for a coded size its
    *   sample entry cannot hold.
    */
-  push(frame: MediaFrame): Fmp4Segment[] {
+  push(item: StreamItem): Fmp4Segment[] {
+
+    // A clock record replaces the one held, before the first keyframe as after it, and anchors every segment closed until the next one arrives.
+    if(item.kind === "clock") {
+
+      this.#clock = item;
+
+      return [];
+    }
 
     const segments: Fmp4Segment[] = [];
 
-    if(frame.kind === "audio") {
+    if(item.kind === "audio") {
 
-      this.#pushAudio(frame);
+      this.#pushAudio(item);
     } else {
 
-      this.#pushVideo(frame, segments);
+      this.#pushVideo(item, segments);
     }
 
     return segments;
@@ -527,7 +562,8 @@ export class Fmp4Writer {
     }
   }
 
-  // Close the segment being filled. An init's first close fixes its audio when no accepted audio frame has, and writes the init ahead of the segment.
+  // Close the segment being filled. An init's first close fixes its audio when no accepted audio frame has, and writes the init ahead of the segment. A held clock
+  // record anchors the segment, its origin stated on the video track's clock, the timescale its decode times count in.
   #close(init: OpenInit, segments: Fmp4Segment[]): void {
 
     if(init.audio.kind === "open") {
@@ -541,7 +577,8 @@ export class Fmp4Writer {
       init.written = true;
     }
 
-    segments.push(writeSegment(init.segment, init.sequence));
+    segments.push(writeSegment(init.segment, init.sequence, (this.#clock === undefined) ? undefined :
+      { clock: this.#clock, origin: { rate: init.video.rate, timestamp: init.origin.timestamp } }));
     init.segment = { audio: [], video: [], videoDuration: 0 };
     init.sequence++;
   }
@@ -753,18 +790,37 @@ function trackRun(id: number, samples: readonly Sample[]): TrackRun | undefined 
 
 /* Write a media segment in one allocation: the `moof` and `mdat` sizes are counted first, then every header and field is written in place and each sample's bytes
  * copied in after the `mdat` header, so the segment is one buffer with its `moof` and `mdat` as views into it. A track with no sample in the segment has no `traf`.
+ * With an anchor, the `prft` opens the allocation ahead of the `moof`, its media time the video run's decode time. Each `trun` data offset counts from the moof's
+ * first byte, so the `prft` moves none of them, and the views hold their own boxes alone.
  */
-function writeSegment(segment: OpenSegment, sequence: number): Fmp4Segment {
+function writeSegment(segment: OpenSegment, sequence: number, anchor?: ClockAnchor): Fmp4Segment {
 
-  const runs = [ trackRun(VIDEO_TRACK_ID, segment.video), trackRun(AUDIO_TRACK_ID, segment.audio) ].filter((run) => run !== undefined);
+  const video = trackRun(VIDEO_TRACK_ID, segment.video);
+  const runs = [ video, trackRun(AUDIO_TRACK_ID, segment.audio) ].filter((run) => run !== undefined);
   const trunSize = (run: TrackRun): number => TRUN_FIXED_SIZE + (run.samples.length * TRUN_ENTRY_SIZE);
   const trafSize = (run: TrackRun): number => BOX_HEADER_SIZE + TFHD_SIZE + TFDT_SIZE + trunSize(run);
   const moofSize = runs.reduce((size, run) => size + trafSize(run), BOX_HEADER_SIZE + MFHD_SIZE);
   const mdatSize = runs.reduce((size, run) => run.samples.reduce((total, sample) => total + sample.size, size), BOX_HEADER_SIZE);
-  const data = Buffer.alloc(moofSize + mdatSize);
-  let dataOffset = moofSize + BOX_HEADER_SIZE;
-  let offset = writeBoxHeader(data, 0, { size: moofSize, type: "moof" });
 
+  // Every segment holds video, so a held clock always has a first video sample to anchor.
+  const reference = ((anchor === undefined) || (video === undefined)) ? undefined : { anchor, mediaTime: video.decodeTime };
+  const moofOffset = (reference === undefined) ? 0 : PRFT_SIZE;
+  const data = Buffer.alloc(moofOffset + moofSize + mdatSize);
+  let dataOffset = moofSize + BOX_HEADER_SIZE;
+  let offset = 0;
+
+  if(reference !== undefined) {
+
+    const ntp = ntpTimestamp(reference);
+
+    offset = writeFullBoxHeader(data, offset, { flags: 0, size: PRFT_SIZE, type: "prft", version: 1 });
+    offset = data.writeUInt32BE(VIDEO_TRACK_ID, offset);
+    offset = data.writeUInt32BE(ntp.seconds, offset);
+    offset = data.writeUInt32BE(ntp.fraction, offset);
+    offset = writeUInt64(data, offset, reference.mediaTime);
+  }
+
+  offset = writeBoxHeader(data, offset, { size: moofSize, type: "moof" });
   offset = writeFullBoxHeader(data, offset, { flags: 0, size: MFHD_SIZE, type: "mfhd", version: 0 });
   offset = data.writeUInt32BE(sequence, offset);
 
@@ -802,5 +858,27 @@ function writeSegment(segment: OpenSegment, sequence: number): Fmp4Segment {
     }
   }
 
-  return { data, mdat: data.subarray(moofSize), moof: data.subarray(0, moofSize), type: "media" };
+  return { data, mdat: data.subarray(moofOffset + moofSize), moof: data.subarray(moofOffset, moofOffset + moofSize), type: "media" };
+}
+
+/* The NTP timestamp of a segment's first video sample on the camera's wall clock, as seconds since 1900 above a 32-bit fraction of a second: the clock record's
+ * seconds and nanoseconds, moved by the sample's camera time less the clock's uptime. The uptime is unwrapped against the sample first, by the multiple of 2 ** 32
+ * that brings it nearest the sample's time on the clock's rate. That holds the offset within half a wrap, less than the seventy years from 1900 to 1970, so the
+ * wall time never falls before NTP's epoch. The wall time is one rational, its numerator over 10 ** 9 times the video rate times the clock's rate, built in
+ * `bigint`, and one division of it, never negative, rounds down. A number cannot hold its products exactly, and parts truncated one by one would round a negative
+ * offset, which the segment a keyframe closes carries, toward zero. The seconds wrap at 2 ** 32, NTP's era, as the field does.
+ */
+function ntpTimestamp(reference: { anchor: ClockAnchor; mediaTime: number }): { fraction: number; seconds: number } {
+
+  const { anchor: { clock, origin }, mediaTime } = reference;
+  const sample = origin.timestamp + mediaTime;
+  const wraps = Math.round((rescale({ rate: origin.rate, timestamp: sample }, clock.rate) - clock.timestamp) / TIMESTAMP_WRAP);
+  const uptime = clock.timestamp + (wraps * TIMESTAMP_WRAP);
+  const videoRate = BigInt(origin.rate);
+  const clockRate = BigInt(clock.rate);
+  const wall = ((((BigInt(clock.seconds) + NTP_UNIX_OFFSET) * NANOSECONDS_PER_SECOND) + BigInt(clock.nanoseconds)) * videoRate * clockRate) +
+    (((BigInt(sample) * clockRate) - (BigInt(uptime) * videoRate)) * NANOSECONDS_PER_SECOND);
+  const ntp = (wall << 32n) / (NANOSECONDS_PER_SECOND * videoRate * clockRate);
+
+  return { fraction: Number(BigInt.asUintN(32, ntp)), seconds: Number(BigInt.asUintN(32, ntp >> 32n)) };
 }
