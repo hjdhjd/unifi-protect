@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## 5.7.2 (2026-11-30)
+  * New feature: wall-clock time in UBV livestreams. Segments from `audio: "opus"` and `upstream: "ubv"` streams now carry the camera's own time in a `prft` box, so you know when each one was captured, across reconnects too.
+  * Improvement: quieter connection logs. A lost connection or a dropped realtime events stream now logs one short line saying why and what happens next, and throttling now logs only at debug - listen for `throttleEntered` and `throttleExited` to tell your own users.
+  * Housekeeping.
+
 ## 5.7.1 (2026-11-28)
   * Improvement: clearer sign-in errors. A refused sign-in now tells you why - a wrong password, a locked account, multi-factor authentication, or a console with no internet, for example - and the error's `signInReason` gives you UniFi OS's own code and message.
   * Improvement: accounts without access to the console now raise `ProtectAuthorizationError` when they sign in, so you can tell them apart from a wrong password.
