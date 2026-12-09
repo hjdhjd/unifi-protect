@@ -21,11 +21,11 @@
  *
  * @module LivestreamSessionIntake
  */
+import { PROTECT_LIVESTREAM_AUDIO_DRIFT_MS, PROTECT_LIVESTREAM_AUDIO_WAIT_MS } from "../shared/settings.ts";
 import { Fmp4Writer } from "../protocol/media/fmp4/writer.ts";
 import type { LivestreamAudioCodec } from "../protocol/media/codecs/codecs.ts";
 import type { LivestreamInit } from "../protocol/media/fmp4/init-segment.ts";
 import type { MediaFrame } from "../protocol/media/frames.ts";
-import { PROTECT_LIVESTREAM_AUDIO_WAIT_MS } from "../shared/settings.ts";
 import { ProtectLivestreamAudioError } from "../shared/errors.ts";
 import type { ProtectLogging } from "../shared/logging.ts";
 import type { Segment } from "./session.ts";
@@ -334,6 +334,10 @@ export class Fmp4Intake implements LivestreamIntake {
  * controller acts on the play command, while an init written before the audio arrives states no audio track. A camera that sends no audio streams video alone, at
  * once when none is expected and at the wait's length when it was.
  *
+ * Every stream gives its writer the audio drift (`PROTECT_LIVESTREAM_AUDIO_DRIFT_MS`), the furthest its audio is placed from its stamps. The writer lays each audio
+ * sample end to end at the duration its codec states, so the uneven and sometimes backward stamps of the audio Protect transcodes for a third-party camera never
+ * end the stream, while a gap or a surplus past the drift brings the audio back to its stamps.
+ *
  * @category Transport
  */
 export class UbvIntake implements LivestreamIntake {
@@ -348,7 +352,7 @@ export class UbvIntake implements LivestreamIntake {
   #mismatchDeadline: number | undefined;
 
   /**
-   * Create the intake for one session.
+   * Create the intake for one session, its writer given the audio drift and, when the camera sends audio, the audio wait.
    *
    * @param options - `audio` is the codec the stream asked for, `audioExpected` says whether the camera sends audio, which decides whether the writer waits for it,
    *   `segmentLength` is the writer's segment length in milliseconds, and `sink` takes each frame and each segment the intake completes.
@@ -357,7 +361,8 @@ export class UbvIntake implements LivestreamIntake {
 
     this.#audio = options.audio;
     this.#sink = options.sink;
-    this.#writer = new Fmp4Writer({ ...(options.audioExpected ? { audioWait: PROTECT_LIVESTREAM_AUDIO_WAIT_MS } : {}), segmentLength: options.segmentLength });
+    this.#writer = new Fmp4Writer({ audioDrift: PROTECT_LIVESTREAM_AUDIO_DRIFT_MS, ...(options.audioExpected ? { audioWait: PROTECT_LIVESTREAM_AUDIO_WAIT_MS } : {}),
+      segmentLength: options.segmentLength });
   }
 
   /**

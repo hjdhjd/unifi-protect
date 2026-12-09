@@ -47,7 +47,7 @@ const CLOCK: ClockSync = { kind: "clock", nanoseconds: 0, rate: 1000, seconds: 1
 // The init and the media segments one writer answers for a stream, led by the clock record when asked, so every media segment opens with a `prft`.
 function written(audio: boolean, clock = false): { init: Buffer; media: Buffer[] } {
 
-  const writer = new Fmp4Writer({ segmentLength: 100 });
+  const writer = new Fmp4Writer({ audioDrift: 100, segmentLength: 100 });
   const items: StreamItem[] = clock ? [ CLOCK, ...stream(audio) ] : stream(audio);
   const segments = items.flatMap((item) => writer.push(item));
 

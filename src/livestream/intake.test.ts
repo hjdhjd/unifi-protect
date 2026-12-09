@@ -1,10 +1,11 @@
 /* Copyright(C) 2019-2026, HJD (https://github.com/hjdhjd). All rights reserved.
  *
  * intake.test.ts: Tests for the UBV intake - the frames it hands its sink ahead of its writer, the clock records it hands its writer alone, the audio of another
- * codec it drops and the run of it that ends the stream, and the audio wait it gives its writer when the camera sends audio. Every stream is synthetic, built
- * through the UBV and codec builders.
+ * codec it drops and the run of it that ends the stream, the audio wait it gives its writer when the camera sends audio, and the audio drift that lays a
+ * millisecond stream's uneven audio end to end. Every stream is synthetic, built through the UBV and codec builders.
  */
-import { UBV_AAC, UBV_CLOCK, ubvRecord } from "../protocol/media/ubv.helpers.ts";
+import { UBV_AAC, UBV_CLOCK, UBV_OPUS, ubvRecord } from "../protocol/media/ubv.helpers.ts";
+import { adtsFrame, opusPacket } from "../protocol/media/codecs/codecs.helpers.ts";
 import { describe, test } from "node:test";
 import { ubvAudio, ubvOpening, ubvVideo } from "./session.helpers.ts";
 import type { LivestreamInit } from "../protocol/media/fmp4/init-segment.ts";
@@ -13,7 +14,6 @@ import type { MediaFrame } from "../protocol/media/frames.ts";
 import { ProtectLivestreamAudioError } from "../shared/errors.ts";
 import type { Segment } from "./session.ts";
 import { UbvIntake } from "./intake.ts";
-import { adtsFrame } from "../protocol/media/codecs/codecs.helpers.ts";
 import assert from "node:assert/strict";
 import { readFragment } from "../protocol/media/fmp4/writer.helpers.ts";
 import { u32 } from "../protocol/media/boxes.ts";
@@ -217,5 +217,23 @@ describe("UbvIntake", () => {
 
     assert.deepEqual(inits.map(({ codec }) => codec), ["avc1.4d001e,opus"]);
     assert.deepEqual(inits[0]?.description.tracks.map(({ codec }) => codec), [ "h264", "opus" ]);
+  });
+
+  test("a stream whose video and audio records each count milliseconds, its Opus stepping 20 ms with one step backwards, writes its init and media", () => {
+
+    // A third-party camera's records, each carrying clock code 2: video every 40 ms from a keyframe, and Opus packets of 20 ms stamped 10, 30 and 50 ms past it,
+    // then 45, behind the one before it, and every 20 ms from 70. The writer lays the packets end to end, so the stream writes an init carrying Opus and a media
+    // segment each time its video reaches 120 ms past the last close.
+    const { inits, media, sink } = collector();
+    const intake = new UbvIntake({ audio: "opus", audioExpected: true, segmentLength: 100, sink });
+    const opusAt = (milliseconds: number): Buffer => ubvRecord({ clock: 2, payload: opusPacket({ config: 9, payload: Buffer.from([0x0c]), stereo: false }),
+      timestamp: milliseconds, track: UBV_OPUS });
+    const videoAt = (milliseconds: number): Buffer => ubvVideo(milliseconds, { clock: 2, keyframe: milliseconds === 0 });
+
+    intake.push(Buffer.concat([ videoAt(0), opusAt(10), opusAt(30), videoAt(40), opusAt(50), opusAt(45), opusAt(70), videoAt(80), opusAt(90), opusAt(110),
+      videoAt(120), opusAt(130), opusAt(150), videoAt(160), opusAt(170), opusAt(190), videoAt(200), opusAt(210), opusAt(230), videoAt(240) ]));
+
+    assert.deepEqual(inits.map(({ codec }) => codec), ["avc1.4d001e,opus"]);
+    assert.equal(media.length, 2);
   });
 });

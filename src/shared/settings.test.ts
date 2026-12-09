@@ -9,9 +9,9 @@
 import * as settings from "./settings.ts";
 import { PROTECT_API_ERROR_LIMIT, PROTECT_API_RETRY_INTERVAL, PROTECT_API_TIMEOUT, PROTECT_BOOTSTRAP_REFRESH_INTERVAL, PROTECT_CAPTURE_DEFAULT_DURATION,
   PROTECT_CAPTURE_SNAPSHOT_EXEMPLARS, PROTECT_CLI_DURATION_MAX_MS, PROTECT_EVENTS_OCCURRENCE_LIMIT, PROTECT_EVENTS_WATCHDOG_TIMEOUT,
-  PROTECT_LIVESTREAM_AUDIO_WAIT_MS, PROTECT_LIVESTREAM_ESTABLISH_BACKOFF_MS, PROTECT_LIVESTREAM_HEARTBEAT_TIMEOUT, PROTECT_REBOOT_ANTICIPATION_WINDOW_MS,
-  PROTECT_REBOOT_DETECTION_THRESHOLD, PROTECT_RECOVERY_BACKOFF_KNOWN_MS, PROTECT_RECOVERY_BACKOFF_UNKNOWN_MS, PROTECT_RECOVERY_REFUSAL_SCHEDULE_MS,
-  PROTECT_RECOVERY_STEADY_INTERVAL_MS } from "./settings.ts";
+  PROTECT_LIVESTREAM_AUDIO_DRIFT_MS, PROTECT_LIVESTREAM_AUDIO_WAIT_MS, PROTECT_LIVESTREAM_ESTABLISH_BACKOFF_MS, PROTECT_LIVESTREAM_HEARTBEAT_TIMEOUT,
+  PROTECT_REBOOT_ANTICIPATION_WINDOW_MS, PROTECT_REBOOT_DETECTION_THRESHOLD, PROTECT_RECOVERY_BACKOFF_KNOWN_MS, PROTECT_RECOVERY_BACKOFF_UNKNOWN_MS,
+  PROTECT_RECOVERY_REFUSAL_SCHEDULE_MS, PROTECT_RECOVERY_STEADY_INTERVAL_MS } from "./settings.ts";
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -71,6 +71,13 @@ describe("settings", () => {
     const wait: number = PROTECT_LIVESTREAM_AUDIO_WAIT_MS;
 
     assert.ok(wait <= (PROTECT_LIVESTREAM_ESTABLISH_BACKOFF_MS[0] ?? 0), "the audio wait must fit the first establishing window");
+  });
+
+  // The audio drift is the furthest a UBV stream's audio is placed from its stamps, and so from the video those stamps share a clock with: jitter inside it is laid
+  // end to end, and a gap or surplus past it brings the audio back to its stamps.
+  test("PROTECT_LIVESTREAM_AUDIO_DRIFT_MS is 100 ms", () => {
+
+    assert.equal(PROTECT_LIVESTREAM_AUDIO_DRIFT_MS, 100, "the audio drift must be 100 ms");
   });
 
   // The reboot-detection threshold sits far above the controller's observed millisecond upSince jitter and far below any realistic reboot delta (the prior uptime,

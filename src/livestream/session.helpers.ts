@@ -121,18 +121,19 @@ const UBV_IDR = h264Unit(H264_IDR, Buffer.from([ 0x88, 0x84, 0x21 ]));
 const UBV_SLICE = h264Unit(H264_NON_IDR, Buffer.from([ 0x9a, 0x02, 0x4c ]));
 
 /**
- * Build a UBV record of an H.264 frame on the 90 kHz clock: a keyframe carrying the stream's parameter sets with its IDR slice, or a frame carrying its slice alone.
+ * Build a UBV record of an H.264 frame on the 90 kHz clock, or on the clock a clock code names: a keyframe carrying the stream's parameter sets with its IDR slice,
+ * or a frame carrying its slice alone.
  *
- * @param ticks - The frame's timestamp on the 90 kHz clock.
- * @param opts  - `keyframe` marks a keyframe, and `sps` replaces the SPS a keyframe carries.
+ * @param ticks - The frame's timestamp on its clock.
+ * @param opts  - `clock` is the record's clock code, 0 unless given, `keyframe` marks a keyframe, and `sps` replaces the SPS a keyframe carries.
  *
  * @returns The record's bytes.
  */
-export function ubvVideo(ticks: number, opts: { keyframe?: boolean; sps?: Buffer } = {}): Buffer {
+export function ubvVideo(ticks: number, opts: { clock?: number; keyframe?: boolean; sps?: Buffer } = {}): Buffer {
 
-  const { keyframe = false, sps = UBV_SPS } = opts;
+  const { clock, keyframe = false, sps = UBV_SPS } = opts;
 
-  return ubvRecord({ keyframe, payload: keyframe ? lengthPrefixed(sps, UBV_PPS, UBV_IDR) : lengthPrefixed(UBV_SLICE), timestamp: ticks, track: UBV_H264 });
+  return ubvRecord({ clock, keyframe, payload: keyframe ? lengthPrefixed(sps, UBV_PPS, UBV_IDR) : lengthPrefixed(UBV_SLICE), timestamp: ticks, track: UBV_H264 });
 }
 
 /**

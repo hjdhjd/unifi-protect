@@ -224,6 +224,15 @@ export const PROTECT_LIVESTREAM_SEGMENT_LENGTH = 100;
 export const PROTECT_LIVESTREAM_AUDIO_WAIT_MS = 3000;
 
 /**
+ * Livestream audio drift, in milliseconds: the furthest a UBV stream's audio strays from its stamps in the segments the library writes. Each audio sample lasts what
+ * its codec states and follows the one before it end to end, so the jitter a third-party camera's audio stamps carry never moves a sample. A stamp more than this
+ * past where the previous sample ends is a gap, which that sample stretches to cover, and a stamp more than this short of it is surplus audio, dropped until the
+ * stamps catch up. It bounds where audio is placed on the stream's timeline and nothing else, and is unrelated to the livestream delay tolerance,
+ * {@link PROTECT_LIVESTREAM_DEFAULT_TOLERANCE_MS}, which recovery reads.
+ */
+export const PROTECT_LIVESTREAM_AUDIO_DRIFT_MS = 100;
+
+/**
  * Talkback send-buffer safety ceiling, in bytes. The TalkbackSession drains a consumer-supplied audio source with structural backpressure - it pulls the next chunk only
  * after the socket has absorbed the prior one - so a real-time, producer-paced source (an ffmpeg pipe) keeps the WebSocket's bufferedAmount near zero and never
  * approaches this bound. The ceiling exists for the other case: a non-real-time source (a file fed faster than the wire can drain) would otherwise balloon the socket's

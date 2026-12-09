@@ -1,8 +1,8 @@
 /* Copyright(C) 2019-2026, HJD (https://github.com/hjdhjd). All rights reserved.
  *
  * writer.test.ts: Tests for the fMP4 writer - the init each stream writes and its fields, every sample read back in sample form, the one timeline and its exact
- * conversions, the segment close, the restarts on a video or audio change, the parameter sets a frame may repeat or change, the drops, the bounds, the one
- * allocation behind each segment, and the wall clock a clock record puts on the segments after it.
+ * conversions, the segment close, the restarts on a video or audio change, the parameter sets a frame may repeat or change, the drops, the audio its codec
+ * times and its stamps hold within the drift, the bounds, the one allocation behind each segment, and the wall clock a clock record puts on the segments after it.
  */
 import { AV1_FRAME, H264_IDR, H264_NON_IDR, H265_IDR_W_RADL, H265_TRAIL_R, adtsFrame, av1SequenceHeader, h264Pps, h264Sps, h264Unit, h265Pps, h265Sps, h265Unit,
   h265Vps, lengthPrefixed, obu, opusPacket, temporalDelimiter } from "../codecs/codecs.helpers.ts";
@@ -10,7 +10,7 @@ import type { AudioFrame, ClockSync, MediaFrame, StreamItem, VideoFrame } from "
 import type { Av1SequenceHeaderFields, H264SpsFields, H265SpsFields } from "../codecs/codecs.helpers.ts";
 import type { LivestreamAudioCodec, LivestreamVideoCodec } from "../codecs/codecs.ts";
 import { audioFrame, readFragment, videoFrame } from "./writer.helpers.ts";
-import { box, children, fixed16, fullBox, u16, u32 } from "../boxes.ts";
+import { box, children, findChild, fixed16, fullBox, readUInt, u16, u32 } from "../boxes.ts";
 import { describe, test } from "node:test";
 import type { Fmp4Segment } from "./writer.ts";
 import { Fmp4Writer } from "./writer.ts";
@@ -96,20 +96,21 @@ const ESDS = Buffer.from([ 0x00, 0x00, 0x00, 0x27, 0x65, 0x73, 0x64, 0x73, 0x00,
 const ORIGIN = 180000000;
 const AUDIO_ORIGIN = 96000000;
 
-/* A stream opening on a keyframe at the origin: video frames 3600 ticks apart, `key` first and then each of `deltas`, interleaved in time with the audio frames given,
- * which sit 1920 ticks apart on a 48 kHz clock from 1440 ticks past the origin. At the default segment length of 100 ms, the fourth video frame closes the first
- * segment over the first three.
+/* A stream opening on a keyframe at the origin: video frames 3600 ticks apart, `key` first and then each of `deltas`, with the audio frames given pushed one after
+ * each video frame. The audio frames step by their codec's frame length on a 48 kHz clock from 1440 ticks past the origin: 1024 ticks for AAC, and 960 for the
+ * Opus packets of configuration 9 the suite builds. At the default segment length of 100 ms, the fourth video frame closes the first segment over the first three.
  */
 function stream(opts: { audio?: readonly Buffer[]; audioCodec?: LivestreamAudioCodec; codec: LivestreamVideoCodec; deltas: readonly Buffer[];
   key: Buffer; }): MediaFrame[] {
 
   const { audio = [], audioCodec = "aac", codec, deltas, key } = opts;
-  const video = [ key, ...deltas ].map((data, index) => ({ at: index * 0.04, frame: videoFrame(codec, data, { keyframe: index === 0,
-    timestamp: ORIGIN + (index * 3600) }) }));
-  const sound = audio.map((data, index) => ({ at: 0.03 + (index * 0.04), frame: audioFrame(audioCodec, data, { rate: 48000,
-    timestamp: AUDIO_ORIGIN + 1440 + (index * 1920) }) }));
+  const step = (audioCodec === "aac") ? 1024 : 960;
+  const video = [ key, ...deltas ].map((data, index) => ({ frame: videoFrame(codec, data, { keyframe: index === 0, timestamp: ORIGIN + (index * 3600) }),
+    order: index }));
+  const sound = audio.map((data, index) => ({ frame: audioFrame(audioCodec, data, { rate: 48000, timestamp: AUDIO_ORIGIN + 1440 + (index * step) }),
+    order: index + 0.5 }));
 
-  return [ ...video, ...sound ].toSorted((first, second) => first.at - second.at).map(({ frame }) => frame);
+  return [ ...video, ...sound ].toSorted((first, second) => first.order - second.order).map(({ frame }) => frame);
 }
 
 // An H.264 keyframe or frame `ticks` past the origin on the 90 kHz clock, and an AAC frame `ticks` past the origin on the 48 kHz clock.
@@ -131,7 +132,7 @@ function sound(ticks: number, data = aac([0x11])): AudioFrame {
 // Every frame and clock record pushed through one writer in order, and every segment the pushes answer.
 function write(items: readonly StreamItem[], segmentLength = 100): Fmp4Segment[] {
 
-  const writer = new Fmp4Writer({ segmentLength });
+  const writer = new Fmp4Writer({ audioDrift: 100, segmentLength });
 
   return items.flatMap((item) => writer.push(item));
 }
@@ -165,6 +166,34 @@ function decodeTimes(read: readonly Fragment[], trackId: number): { decodeTime: 
 
   return read.flatMap((fragment) => fragment.tracks.filter((track) => track.trackId === trackId).map((track) => ({ decodeTime: track.decodeTime,
     duration: track.samples.reduce((total, sample) => total + sample.duration, 0) })));
+}
+
+// Each sample of one track across fragments, with its bytes, its duration, and the decode time its fragment's tfdt and the durations ahead of it place it at.
+function placements(read: readonly Fragment[], trackId: number): { bytes: Buffer; decodeTime: number; duration: number }[] {
+
+  return read.flatMap((fragment) => fragment.tracks.filter((track) => track.trackId === trackId).flatMap((track) => {
+
+    let decodeTime = track.decodeTime;
+
+    return track.samples.map(({ bytes, duration }) => {
+
+      const placed = { bytes, decodeTime, duration };
+
+      decodeTime += duration;
+
+      return placed;
+    });
+  }));
+}
+
+// The timescale each track of an init counts at, in track order, read from its media header at version 0, 12 bytes into the payload past the version and flags,
+// the creation time and the modification time.
+function timescales(init: Buffer): (number | undefined)[] {
+
+  const moov = findChild(init, { end: init.length, start: 0 }, "moov") ?? { end: 0, start: 0 };
+  const traks = [...children(init, moov)].filter(({ type }) => type === "trak");
+
+  return traks.map((trak) => readUInt(init, findChild(init, findChild(init, trak, "mdia"), "mdhd"), 12, 4));
 }
 
 describe("Fmp4Writer inits", () => {
@@ -228,7 +257,7 @@ describe("Fmp4Writer inits", () => {
 
   test("the init is written when its first segment closes and answered ahead of it, video alone when no audio is seen", () => {
 
-    const writer = new Fmp4Writer({ segmentLength: 100 });
+    const writer = new Fmp4Writer({ audioDrift: 100, segmentLength: 100 });
     const frames = stream({ codec: "h264", deltas: [ H264_DELTA, H264_DELTA, H264_DELTA ], key: H264_KEY });
     const answers = frames.map((frame) => writer.push(frame));
 
@@ -314,10 +343,12 @@ describe("Fmp4Writer samples", () => {
 
   test("tfdt continues on each track across segments, and the first audio sample keeps its offset from the first keyframe", () => {
 
-    // Video steps of 3600, 3590, 3615, 3600, 3585, 3610 and 3600, and audio steps of 1920, 1900, 1945, 1915 and 1930, the first audio frame 1440 ticks past the
-    // origin on its clock. At 100 ms, the first segment closes over three video samples (10805 ticks) and the second over three more (10795).
+    // Video steps of 3600, 3590, 3615, 3600, 3585, 3610 and 3600, and AAC steps of 1024, 1004, 1049, 1039 and 1034 on a 48 kHz clock, the first audio frame 1440
+    // ticks past the origin on it. At 100 ms, the first segment closes over three video samples (10805 ticks) and four audio samples, and the second over three
+    // more video samples (10795) and one audio sample. Each audio sample lasts its AAC frame's 1024 ticks whatever its step, so the second audio tfdt is the
+    // first's plus 4096, though the fifth frame's stamp lies 20 ticks past it.
     const videoSteps = [ 3600, 3590, 3615, 3600, 3585, 3610, 3600 ];
-    const audioSteps = [ 1920, 1900, 1945, 1915, 1930 ];
+    const audioSteps = [ 1024, 1004, 1049, 1039, 1034 ];
     const videoTimes = videoSteps.reduce((times, step) => [ ...times, (times.at(-1) ?? ORIGIN) + step ], [ORIGIN]);
     const audioTimes = audioSteps.reduce((times, step) => [ ...times, (times.at(-1) ?? 0) + step ], [AUDIO_ORIGIN + 1440]);
     const frames = [ ...videoTimes.map((timestamp, index) => ({ at: (timestamp - ORIGIN) / 90000, frame: videoFrame("h264", (index === 0) ? H264_KEY : H264_DELTA,
@@ -327,21 +358,21 @@ describe("Fmp4Writer samples", () => {
 
     assert.deepEqual(decodeTimes(read, 1), [ { decodeTime: 0, duration: 10805 }, { decodeTime: 10805, duration: 10795 } ]);
     assert.deepEqual(trackSamples(read, 1).map(({ duration }) => duration), videoSteps.slice(0, 6));
-    assert.deepEqual(decodeTimes(read, 2), [ { decodeTime: 1440, duration: 3820 }, { decodeTime: 5260, duration: 5790 } ]);
+    assert.deepEqual(decodeTimes(read, 2), [ { decodeTime: 1440, duration: 4096 }, { decodeTime: 5536, duration: 1024 } ]);
   });
 
   test("a camera time past 24 days of uptime writes exact timestamps", () => {
 
     // Two origins on a 90 kHz clock and each converted to 48 kHz: 238163607510 (high half 55) is 127020590672, and 24019397514375 is 12810345341000. The first
-    // audio frame sits 1440 ticks past each converted origin, so its tfdt reads 1440 only when the conversion is exact.
+    // audio frame sits 1440 ticks past each converted origin, so its tfdt reads 1440 only when the conversion is exact, and the second one AAC frame after it.
     for(const [ origin, converted ] of [ [ 238163607510, 127020590672 ], [ 24019397514375, 12810345341000 ] ] as const) {
 
       const frames = [ videoFrame("h264", H264_KEY, { keyframe: true, timestamp: origin }),
         audioFrame("aac", aac([1]), { rate: 48000, timestamp: converted + 1440 }), videoFrame("h264", H264_DELTA, { timestamp: origin + 3600 }),
-        audioFrame("aac", aac([2]), { rate: 48000, timestamp: converted + 3360 }), videoFrame("h264", H264_DELTA, { timestamp: origin + 7200 }),
+        audioFrame("aac", aac([2]), { rate: 48000, timestamp: converted + 2464 }), videoFrame("h264", H264_DELTA, { timestamp: origin + 7200 }),
         videoFrame("h264", H264_DELTA, { timestamp: origin + 10800 }) ];
 
-      assert.deepEqual(decodeTimes(fragments(write(frames)), 2), [{ decodeTime: 1440, duration: 1920 }], String(origin));
+      assert.deepEqual(decodeTimes(fragments(write(frames)), 2), [{ decodeTime: 1440, duration: 1024 }], String(origin));
     }
   });
 });
@@ -364,10 +395,10 @@ describe("Fmp4Writer opening and dropping", () => {
 
   test("audio that starts before the origin is dropped, and the first audio sample is the first frame at or past it", () => {
 
-    // After the keyframe, AAC frames 480 ticks before the origin and then 480 and 2400 ticks past it.
-    const read = fragments(write([ key(0), sound(-480, aac([1])), sound(480, aac([2])), delta(3600), sound(2400, aac([3])), delta(7200), delta(10800) ]));
+    // After the keyframe, AAC frames 480 ticks before the origin and then 480 and 1504 ticks past it.
+    const read = fragments(write([ key(0), sound(-480, aac([1])), sound(480, aac([2])), delta(3600), sound(1504, aac([3])), delta(7200), delta(10800) ]));
 
-    assert.deepEqual(decodeTimes(read, 2), [{ decodeTime: 480, duration: 1920 }]);
+    assert.deepEqual(decodeTimes(read, 2), [{ decodeTime: 480, duration: 1024 }]);
     assert.deepEqual(trackSamples(read, 2).map(({ bytes }) => bytes), [Buffer.from([2])]);
   });
 
@@ -382,14 +413,14 @@ describe("Fmp4Writer opening and dropping", () => {
 
   test("a video record of parameter sets alone and an ADTS frame of its header alone are each dropped, and no zero-size sample is written", () => {
 
-    // A record of the SPS and PPS alone at 5000 ticks, and an ADTS frame with no raw data at 3360: had either been kept, it would have finished the frame before
-    // it with a shorter step and been written as a sample of no bytes.
-    const read = fragments(write([ key(0), sound(1440, aac([1])), delta(3600), delta(5000, lengthPrefixed(SPS, PPS)), sound(3360, aac([])), delta(7200),
-      sound(5280, aac([2])), delta(10800) ]));
+    // A record of the SPS and PPS alone at 5000 ticks, and an ADTS frame with no raw data at 2464: had either been kept, it would have been written as a sample of
+    // no bytes, the video record finishing the frame before it with a shorter step.
+    const read = fragments(write([ key(0), sound(1440, aac([1])), delta(3600), delta(5000, lengthPrefixed(SPS, PPS)), sound(2464, aac([])), delta(7200),
+      sound(3488, aac([2])), delta(10800) ]));
 
     assert.deepEqual(trackSamples(read, 1).map(({ bytes, duration }) => ({ bytes, duration })), [ { bytes: lengthPrefixed(IDR), duration: 3600 },
       { bytes: H264_DELTA, duration: 3600 }, { bytes: H264_DELTA, duration: 3600 } ]);
-    assert.deepEqual(trackSamples(read, 2).map(({ bytes, duration }) => ({ bytes, duration })), [{ bytes: Buffer.from([1]), duration: 3840 }]);
+    assert.deepEqual(trackSamples(read, 2).map(({ bytes, duration }) => ({ bytes, duration })), [{ bytes: Buffer.from([1]), duration: 1024 }]);
   });
 
   test("a frame that is not a keyframe and belongs to no init drops video until the next keyframe, the held frame's duration spanning the gap", () => {
@@ -428,7 +459,7 @@ describe("Fmp4Writer segments", () => {
       timestamp: 50000000 + ticks });
     const answers = (frames: VideoFrame[]): string[][] => {
 
-      const writer = new Fmp4Writer({ segmentLength: 80 });
+      const writer = new Fmp4Writer({ audioDrift: 100, segmentLength: 80 });
 
       return frames.map((frame) => kinds(writer.push(frame)));
     };
@@ -587,7 +618,7 @@ describe("Fmp4Writer wall clock", () => {
 
     // The second clock steps the wall clock 4.9 s ahead of the first: the second segment's first sample, 120 ms past the origin, is 20 ms past its second. It
     // arrives while the open segment holds a sample, which it neither closes nor drops.
-    const writer = new Fmp4Writer({ segmentLength: 100 });
+    const writer = new Fmp4Writer({ audioDrift: 100, segmentLength: 100 });
     const answers = [ clock({ uptime: ORIGIN_MS }), key(0), delta(3600), delta(7200), delta(10800), delta(14400),
       clock({ seconds: WALL_SECONDS + 5, uptime: ORIGIN_MS + 100 }), delta(18000), delta(21600) ].map((item) => writer.push(item));
 
@@ -671,7 +702,7 @@ describe("Fmp4Writer audio wait", () => {
     // At 100 ms with a wait of 1000 ms, the video reaches the segment length at 10800 ticks and the segment stays open. An AAC frame 9600 ticks past the origin on
     // its clock, 18000 on the video clock, teaches the writer its configuration, and the video frame after it closes the segment over five samples, under an init
     // carrying the audio.
-    const writer = new Fmp4Writer({ audioWait: 1000, segmentLength: 100 });
+    const writer = new Fmp4Writer({ audioDrift: 100, audioWait: 1000, segmentLength: 100 });
     const answers = [ key(0), delta(3600), delta(7200), delta(10800), delta(14400), sound(9600, aac([1])), delta(18000) ].map((frame) => writer.push(frame));
 
     assert.deepEqual(answers.map(kinds), [ [], [], [], [], [], [], [ "init", "media" ] ]);
@@ -683,7 +714,7 @@ describe("Fmp4Writer audio wait", () => {
 
     // An AAC frame 480 ticks before the origin arrives after the keyframe: it is dropped, and its configuration learned, so the wait is over before it begins and
     // the fourth video frame closes the first segment at the segment length.
-    const writer = new Fmp4Writer({ audioWait: 1000, segmentLength: 100 });
+    const writer = new Fmp4Writer({ audioDrift: 100, audioWait: 1000, segmentLength: 100 });
     const answers = [ key(0), sound(-480, aac([1])), delta(3600), delta(7200), delta(10800) ].map((frame) => writer.push(frame));
 
     assert.deepEqual(answers.map(kinds), [ [], [], [], [], [ "init", "media" ] ]);
@@ -695,7 +726,7 @@ describe("Fmp4Writer audio wait", () => {
 
     // A wait of 320 ms is 28800 ticks: with no audio, the frame at 28800 closes the first segment over eight samples under a video-only init, and the written init's
     // next segment closes at the segment length, 9000 ticks, as the frame at 39600 arrives over three.
-    const writer = new Fmp4Writer({ audioWait: 320, segmentLength: 100 });
+    const writer = new Fmp4Writer({ audioDrift: 100, audioWait: 320, segmentLength: 100 });
     const answers = [ key(0), ...Array.from({ length: 11 }, (_value, index) => delta((index + 1) * 3600)) ].map((frame) => writer.push(frame));
 
     assert.deepEqual(answers.flatMap((answer, index) => (answer.length > 0) ? [{ index, kinds: kinds(answer) }] : []), [ { index: 8, kinds: [ "init", "media" ] },
@@ -710,7 +741,7 @@ describe("Fmp4Writer restarts", () => {
   test("a keyframe whose parameter sets change closes the segment and opens a new init at itself, on the same timeline", () => {
 
     // At a length of 1000 ms no segment closes on its length: a Main keyframe closes the High init's segment, and a High keyframe then closes the Main init's.
-    const writer = new Fmp4Writer({ segmentLength: 1000 });
+    const writer = new Fmp4Writer({ audioDrift: 100, segmentLength: 1000 });
     const answers = [ key(0), delta(3600), delta(7200), key(10800, MAIN_KEY), delta(14400), key(18000) ].map((frame) => writer.push(frame));
 
     assert.deepEqual(answers.map(kinds), [ [], [], [], [ "init", "media" ], [], [ "init", "media" ] ]);
@@ -723,7 +754,7 @@ describe("Fmp4Writer restarts", () => {
   test("a changed keyframe whose finish closes the segment on its length writes no second, empty segment", () => {
 
     // At 120 ms a segment closes at 10800 ticks, which the third step reaches as the changed keyframe finishes the frame before it.
-    const writer = new Fmp4Writer({ segmentLength: 120 });
+    const writer = new Fmp4Writer({ audioDrift: 100, segmentLength: 120 });
 
     assert.deepEqual([ key(0), delta(3600), delta(7200), key(10800, MAIN_KEY) ].map((frame) => kinds(writer.push(frame))), [ [], [], [], [ "init", "media" ] ]);
   });
@@ -735,7 +766,7 @@ describe("Fmp4Writer restarts", () => {
 
     assert.deepEqual(kinds(segments), [ "init", "media" ]);
     assert.deepEqual(trackSamples(fragments(segments), 1).map(({ flags }) => flags), [ 0x02600000, 0x00010000, 0x00010000, 0x02600000, 0x00010000 ]);
-    assert.throws(() => new Fmp4Writer({ segmentLength: 100 }).push(key(0, lengthPrefixed(IDR))), { constructor: ProtectProtocolError,
+    assert.throws(() => new Fmp4Writer({ audioDrift: 100, segmentLength: 100 }).push(key(0, lengthPrefixed(IDR))), { constructor: ProtectProtocolError,
       message: /no sequence parameter set/ });
   });
 
@@ -752,7 +783,7 @@ describe("Fmp4Writer restarts", () => {
     // A second PPS the init lacks: a keyframe carrying it with the init's own sets starts a new init, closing the first init's segment at a length of 1000 ms
     // that no step reaches, and a frame that is not a keyframe carrying it is refused.
     const second = h264Pps({ ppsId: 1 });
-    const writer = new Fmp4Writer({ segmentLength: 1000 });
+    const writer = new Fmp4Writer({ audioDrift: 100, segmentLength: 1000 });
 
     assert.deepEqual([ key(0), delta(3600), key(7200, lengthPrefixed(SPS, PPS, second, IDR)) ].map((frame) => kinds(writer.push(frame))),
       [ [], [], [ "init", "media" ] ]);
@@ -819,8 +850,8 @@ describe("Fmp4Writer restarts", () => {
 
   test("an AAC rate change between keyframes starts a new init at the next keyframe and is never measured as a step", () => {
 
-    // AAC at 48000 Hz, then at index 6 (24000 Hz) from 2640 ticks on its own clock, which counts half as fast, so its timestamp falls far below the frame held at
-    // 48000 Hz and would read as a step backwards.
+    // AAC at 48000 Hz, then at index 6 (24000 Hz) from 2640 ticks on its own clock, which counts half as fast, so placed against the frame held at 48000 Hz its
+    // stamp would be measured on another clock. The new init's last audio sample lasts its AAC frame's 1024 ticks at 24000 Hz.
     const slow = (ticks: number): AudioFrame => audioFrame("aac", aac([0x24], { samplingFrequencyIndex: 6 }), { rate: 24000, timestamp: 48000000 + ticks });
     const segments = write([ key(0), sound(1440), delta(3600), sound(3360), delta(7200), slow(2640), delta(10800), slow(3600), delta(14400), delta(18000),
       key(21600), slow(6000), delta(25200), slow(6900), delta(28800), delta(32400) ]);
@@ -828,14 +859,15 @@ describe("Fmp4Writer restarts", () => {
     assert.deepEqual(kinds(segments), [ "init", "media", "media", "init", "media" ]);
     assert.deepEqual(describeInitSegment(inits(segments)[1]?.data ?? Buffer.alloc(0)).tracks[1], { channels: 2, codec: "aac", id: 2, kind: "audio",
       sampleRate: 24000 });
-    assert.deepEqual(decodeTimes(fragments(segments), 2).at(-1), { decodeTime: 6000, duration: 900 });
+    assert.deepEqual(decodeTimes(fragments(segments), 2).at(-1), { decodeTime: 6000, duration: 1024 });
   });
 
   test("audio below a new init's keyframe is dropped, and the audio frame held across the restart is judged against the new init", () => {
 
     // A Main keyframe at 10800 ticks, 5760 on the 48 kHz clock, and a High keyframe at 21600 closing the Main init's segment, at a length of 1000 ms. In the
     // first stream the frame held when the Main keyframe arrives sits at 3360 and is discarded, and a late frame at 5280 is dropped; in the second, a frame at
-    // 6000 arrives ahead of the keyframe, is held, and is kept as the new init's first audio sample.
+    // 6000 arrives ahead of the keyframe, is held, and is kept as the new init's first audio sample. That frame is placed where the frame before it ends, 3488,
+    // 2512 ticks short of its stamp and within the drift, and keeps that decode time across the restart, so the audio stays end to end.
     const first = fragments(write([ key(0), sound(1440, aac([1])), delta(3600), sound(3360, aac([2])), delta(7200), key(10800, MAIN_KEY), sound(5280, aac([3])),
       sound(7200, aac([4])), delta(14400), sound(9120, aac([5])), delta(18000), key(21600) ], 1000));
     const second = fragments(write([ key(0), sound(1440, aac([1])), delta(3600), sound(3360, aac([2])), delta(7200), sound(6000, aac([6])), key(10800, MAIN_KEY),
@@ -844,7 +876,7 @@ describe("Fmp4Writer restarts", () => {
       .map(({ decodeTime, samples }) => ({ decodeTime, samples: samples.map(({ bytes }) => bytes) })));
 
     assert.deepEqual(audio(first), [ [{ decodeTime: 1440, samples: [Buffer.from([1])] }], [{ decodeTime: 7200, samples: [Buffer.from([4])] }] ]);
-    assert.deepEqual(audio(second), [ [{ decodeTime: 1440, samples: [ Buffer.from([1]), Buffer.from([2]) ] }], [{ decodeTime: 6000, samples: [Buffer.from([6])] }] ]);
+    assert.deepEqual(audio(second), [ [{ decodeTime: 1440, samples: [ Buffer.from([1]), Buffer.from([2]) ] }], [{ decodeTime: 3488, samples: [Buffer.from([6])] }] ]);
   });
 
   test("a header-only ADTS frame ahead of a restart leaves the new init with the held frame's configuration", () => {
@@ -871,13 +903,163 @@ describe("Fmp4Writer restarts", () => {
   });
 });
 
+describe("Fmp4Writer audio timeline", () => {
+
+  test("a stream whose audio stamps step exactly by its codec's frame length, on a clock at its codec's rate, is timed by its stamps exactly, across a " +
+    "restart", () => {
+
+    /* AAC at 48000 Hz and at index 8 (16000 Hz), 1024 ticks a frame, and Opus at 48000 Hz, 960 ticks a packet, each stamped on its codec's own clock from 70 ms
+     * past the origin to before 280 ms and pushed one frame ahead of its stamp, so a frame stamped at or past each later keyframe is held as it arrives. A Main
+     * keyframe at 120 ms starts a second init, which keeps that frame, and a High keyframe at 240 ms closes it, at a length of 1000 ms. Every audio sample written
+     * sits at its stamp and lasts its frame's length, on a track counting at its stamps' clock, and the second fragment opens on the frame kept.
+     */
+    const cases = [
+      { codec: "aac" as const, counts: [ 3, 5 ], data: aac([0x31]), rate: 48000, step: 1024 },
+      { codec: "aac" as const, counts: [ 1, 2 ], data: aac([0x32], { samplingFrequencyIndex: 8 }), rate: 16000, step: 1024 },
+      { codec: "opus" as const, counts: [ 3, 6 ], data: opus([0x33]), rate: 48000, step: 960 }
+    ];
+
+    for(const { codec, counts, data, rate, step } of cases) {
+
+      const label = codec + " at " + String(rate);
+      const first = (70 * rate) / 1000;
+      const stamps = Array.from({ length: Math.ceil((((280 * rate) / 1000) - first) / step) }, (_value, index) => first + (index * step));
+      const video = [ key(0), delta(3600), delta(7200), key(10800, MAIN_KEY), delta(14400), delta(18000), key(21600) ].map((frame) => ({ at: frame.timestamp - ORIGIN,
+        frame }));
+      const sound = stamps.map((stamp) => ({ at: ((stamp - step) * 90000) / rate, frame: audioFrame(codec, data, { rate,
+        timestamp: ((ORIGIN * rate) / 90000) + stamp }) }));
+      const segments = write([ ...video, ...sound ].toSorted((one, other) => one.at - other.at).map(({ frame }) => frame), 1000);
+      const read = fragments(segments);
+      const written = counts.reduce((total, count) => total + count, 0);
+
+      assert.deepEqual(kinds(segments), [ "init", "media", "init", "media" ], label);
+      assert.deepEqual(inits(segments).map(({ data: init }) => timescales(init)), [ [ 90000, rate ], [ 90000, rate ] ], label);
+      assert.deepEqual(read.map(({ tracks }) => tracks[1]?.samples.length), counts, label);
+      assert.deepEqual(placements(read, 2).map(({ decodeTime, duration }) => ({ decodeTime, duration })), stamps.slice(0, written).map((stamp) => ({ decodeTime: stamp,
+        duration: step })), label);
+    }
+  });
+
+  test("Opus stamps on a 48 kHz clock stepping 480 and 1440 ticks, one of them backwards, stay end to end with no refusal", () => {
+
+    // Opus packets of 960 ticks stamped 1440, 1920, 3360, 3840 and 5280 ticks past the origin, then 4800, behind the one before it, then 6240, 6720 and 8160. Each
+    // lies within the drift of where the packet before it ends, so every packet is written in order, 960 ticks after the one before it from the first stamp.
+    const packet = (index: number, ticks: number): AudioFrame => audioFrame("opus", opus([index]), { rate: 48000, timestamp: AUDIO_ORIGIN + ticks });
+    const read = fragments(write([ key(0), packet(0, 1440), delta(3600), packet(1, 1920), packet(2, 3360), delta(7200), packet(3, 3840), packet(4, 5280),
+      packet(5, 4800), delta(10800), packet(6, 6240), packet(7, 6720), delta(14400), packet(8, 8160), delta(18000), delta(21600) ]));
+
+    assert.deepEqual(placements(read, 2), [ 0, 1, 2, 3, 4, 5, 6, 7 ].map((index) => ({ bytes: opus([index]), decodeTime: 1440 + (index * 960), duration: 960 })));
+  });
+
+  test("Opus packets of different TOC durations each last their own, on a 48 kHz clock", () => {
+
+    // A packet of configuration 9 (20 ms, 960 ticks), one of configuration 11 (60 ms, 2880 ticks), a code-1 packet of configuration 9 holding two frames (1920
+    // ticks), and another of configuration 9, each stamped where the one before it ends.
+    const packet = (config: number, frameCountCode: number, ticks: number): AudioFrame => audioFrame("opus", opusPacket({ config, frameCountCode,
+      payload: Buffer.from([ config, frameCountCode ]), stereo: true }), { rate: 48000, timestamp: AUDIO_ORIGIN + ticks });
+    const read = fragments(write([ key(0), packet(9, 0, 1440), delta(3600), packet(11, 0, 2400), delta(7200), packet(9, 1, 5280), delta(10800), packet(9, 0, 7200),
+      delta(14400), packet(9, 0, 8160), delta(18000), delta(21600) ]));
+
+    assert.deepEqual(placements(read, 2).map(({ decodeTime, duration }) => ({ decodeTime, duration })), [ { decodeTime: 1440, duration: 960 },
+      { decodeTime: 2400, duration: 2880 }, { decodeTime: 5280, duration: 1920 }, { decodeTime: 7200, duration: 960 } ]);
+  });
+
+  test("millisecond-stamped AAC at 8000 Hz counts at 8000, laying a stamp 60 ms late end to end and stretching the frame before one 140 ms late", () => {
+
+    /* A third-party camera's clocks: video and AAC at index 11 (8000 Hz) stamped in milliseconds, video every 40 ms from the origin and AAC frames of 1024 ticks,
+     * 128 ms, at 20 and 148 ms, then at 336 ms, 60 ms past where the frame before it ends, then at 544 ms, 140 ms past where that one ends, and at 672 ms. The
+     * drift of 100 ms is 800 ticks on the audio track's clock, so the third frame follows the second end to end at 2208 ticks, and the fourth, 1120 ticks past
+     * where the third ends, stretches the third to its stamp, 4352.
+     */
+    const videoAt = (milliseconds: number): VideoFrame => videoFrame("h264", (milliseconds === 0) ? H264_KEY : H264_DELTA, { keyframe: milliseconds === 0,
+      rate: 1000, timestamp: ORIGIN_MS + milliseconds });
+    const aacAt = (index: number, milliseconds: number): AudioFrame => audioFrame("aac", aac([index], { samplingFrequencyIndex: 11 }), { rate: 1000,
+      timestamp: ORIGIN_MS + milliseconds });
+    const video = Array.from({ length: 20 }, (_value, index) => ({ at: index * 40, frame: videoAt(index * 40) }));
+    const sound = [ 20, 148, 336, 544, 672 ].map((milliseconds, index) => ({ at: milliseconds, frame: aacAt(index, milliseconds) }));
+    const segments = write([ ...video, ...sound ].toSorted((one, other) => one.at - other.at).map(({ frame }) => frame));
+
+    assert.deepEqual(inits(segments).map(({ data }) => timescales(data)), [[ 1000, 8000 ]]);
+    assert.deepEqual(placements(fragments(segments), 2).map(({ decodeTime, duration }) => ({ decodeTime, duration })), [ { decodeTime: 160, duration: 1024 },
+      { decodeTime: 1184, duration: 1024 }, { decodeTime: 2208, duration: 2144 }, { decodeTime: 4352, duration: 1024 } ]);
+  });
+
+  test("a stamp exactly the drift past where the held frame ends is laid end to end, and one a tick further stretches the held frame to it, on a 48 kHz " +
+    "clock", () => {
+
+    // AAC frames of 1024 ticks: the first at 1440 ticks past the origin, ending at 2464, and the second the drift of 100 ms, 4800 ticks, past that end, or one tick
+    // more. A third frame stamped 1024 ticks after the second finishes it.
+    const placed = (gap: number): { decodeTime: number; duration: number }[] => placements(fragments(write([ key(0), sound(1440, aac([1])), delta(3600),
+      delta(7200), delta(10800), sound(2464 + gap, aac([2])), delta(14400), sound(3488 + gap, aac([3])), delta(18000), delta(21600) ])), 2)
+      .map(({ decodeTime, duration }) => ({ decodeTime, duration }));
+
+    assert.deepEqual(placed(4800), [ { decodeTime: 1440, duration: 1024 }, { decodeTime: 2464, duration: 1024 } ]);
+    assert.deepEqual(placed(4801), [ { decodeTime: 1440, duration: 5825 }, { decodeTime: 7265, duration: 1024 } ]);
+  });
+
+  test("surplus audio, a stamp more than the drift short of where the held frame ends, is dropped until the stamps come within it, on a 48 kHz clock", () => {
+
+    // AAC frames of 1024 ticks stamped from 1440 ticks past the origin to 6560, the sixth ending at 7584, then a run whose stamps fall back 6848 ticks: 736, 1760,
+    // 2784, 3808 and 4832. The frames at 736 and 1760, 6848 and 5824 ticks short of that end, are dropped, and the frame at 2784, the drift of 4800 ticks short,
+    // is laid end to end at 7584, as each frame after it is.
+    const read = fragments(write([ key(0), sound(1440, aac([0])), delta(3600), sound(2464, aac([1])), sound(3488, aac([2])), delta(7200), sound(4512, aac([3])),
+      sound(5536, aac([4])), delta(10800), sound(6560, aac([5])), delta(14400), sound(736, aac([6])), sound(1760, aac([7])), delta(18000), sound(2784, aac([8])),
+      sound(3808, aac([9])), sound(4832, aac([10])), delta(21600) ]));
+
+    assert.deepEqual(placements(read, 2), [ 0, 1, 2, 3, 4, 5, 8, 9 ].map((byte, index) => ({ bytes: Buffer.from([byte]), decodeTime: 1440 + (index * 1024),
+      duration: 1024 })));
+  });
+
+  test("a millisecond audio clock beside a 90 kHz video clock never writes a negative decode time", () => {
+
+    // The first keyframe 45 ticks past the origin, 2000000.5 ms, and Opus stamped in milliseconds from 2000000, that keyframe's own millisecond. The audio's offset
+    // from the origin is taken in milliseconds, 0, and then converted to 48 kHz, so the first packet sits at 0 rather than the 24 ticks before it that a difference
+    // of two conversions, each rounded down, gives.
+    const packet = (index: number, milliseconds: number): AudioFrame => audioFrame("opus", opus([index]), { rate: 1000, timestamp: ORIGIN_MS + milliseconds });
+    const read = fragments(write([ key(45), packet(0, 0), packet(1, 20), delta(3645), packet(2, 40), packet(3, 60), delta(7245), packet(4, 80), packet(5, 100),
+      delta(10845) ]));
+
+    assert.deepEqual(placements(read, 2).map(({ decodeTime, duration }) => ({ decodeTime, duration })), [ 0, 1, 2, 3, 4 ].map((index) => ({ decodeTime: index * 960,
+      duration: 960 })));
+  });
+
+  test("audio after a restart that discards a held frame starts no earlier than where that frame ended, on a 48 kHz clock", () => {
+
+    // AAC stamps stepping 424 ticks, each within the drift of the frame before's end, so each is laid end to end ever later than its stamp: [5] is held at 6560
+    // against its stamp of 3560. The Main keyframe at 6750 on the video clock, 3600 on the audio's, discards [5], whose stamp lies before it. [6], stamped 3984,
+    // lies within the drift of the 7584 where [5] ended, so it follows that end rather than its stamp, leaving [5]'s slot empty and the audio never stepping back.
+    const read = fragments(write([ key(0), sound(1440, aac([0])), sound(1864, aac([1])), delta(3600), sound(2288, aac([2])), sound(2712, aac([3])),
+      sound(3136, aac([4])), sound(3560, aac([5])), key(6750, MAIN_KEY), sound(3984, aac([6])), sound(4408, aac([7])), delta(10350), sound(4832, aac([8])),
+      delta(13950), delta(17550), key(21150) ], 1000));
+
+    assert.deepEqual(placements(read, 2).map(({ decodeTime, duration }) => ({ decodeTime, duration })), [ 1440, 2464, 3488, 4512, 5536, 7584, 8608 ].map(
+      (decodeTime) => ({ decodeTime, duration: 1024 })));
+  });
+
+  test("audio after a restart that discards a held frame is dropped while it lies more than the drift short of where that frame ended, on a 48 kHz clock", () => {
+
+    // AAC stamps stepping 424 ticks lay each frame end to end ever later than its stamp, until [8] is held at 9632, exactly the drift past its stamp of 4832. The
+    // Main keyframe at 9375 on the video clock, 5000 on the audio's, discards [8]. [9] and [10] lie more than the drift short of the 10656 where [8] ended, so they
+    // are dropped as surplus, and [11], within it, starts there; [12] and [14] fall more than the drift behind as well and are dropped, and [13], held last, is never
+    // written. No written sample lies more than the drift from its stamp.
+    const stamps = Array.from({ length: 15 }, (_value, index) => 1440 + (index * 424));
+    const frames = (from: number, to: number): AudioFrame[] => stamps.slice(from, to).map((ticks, index) => sound(ticks, aac([from + index])));
+    const read = fragments(write([ key(0), ...frames(0, 5), delta(3600), ...frames(5, 9), delta(7200), key(9375, MAIN_KEY), ...frames(9, 15), delta(12975),
+      delta(16575), delta(20175), key(23775) ], 1000));
+    const placed = placements(read, 2).map(({ bytes, decodeTime }) => ({ id: bytes.readUInt8(0), offset: decodeTime - (stamps[bytes.readUInt8(0)] ?? 0) }));
+
+    assert.deepEqual(placed.map(({ id }) => id), [ 0, 1, 2, 3, 4, 5, 6, 7, 11 ]);
+    assert.ok(placed.every(({ offset }) => (offset >= 0) && (offset <= 4800)), JSON.stringify(placed));
+  });
+});
+
 describe("Fmp4Writer refusals", () => {
 
-  test("a step that is zero or backwards is refused on each track", () => {
+  test("a video step that is zero or backwards is refused", () => {
 
     const pushAll = (frames: MediaFrame[]): void => {
 
-      const writer = new Fmp4Writer({ segmentLength: 100 });
+      const writer = new Fmp4Writer({ audioDrift: 100, segmentLength: 100 });
 
       for(const frame of frames) {
 
@@ -885,7 +1067,9 @@ describe("Fmp4Writer refusals", () => {
       }
     };
 
-    for(const frames of [ [ key(3600), delta(3600) ], [ key(3600), delta(0) ], [ key(0), sound(1440), sound(1440) ], [ key(0), sound(1440), sound(1439) ] ]) {
+    // A video frame that does not step forward is refused. An audio stamp that steps back is never refused: it is placed end to end or dropped as surplus audio,
+    // as the "Fmp4Writer audio timeline" rows state.
+    for(const frames of [ [ key(3600), delta(3600) ], [ key(3600), delta(0) ] ]) {
 
       assert.throws(() => pushAll(frames), { constructor: ProtectProtocolError, message: /step forward/ });
     }
@@ -900,7 +1084,7 @@ describe("Fmp4Writer refusals", () => {
 
     for(const [ name, changed ] of Object.entries(records)) {
 
-      const writer = new Fmp4Writer({ segmentLength: 100 });
+      const writer = new Fmp4Writer({ audioDrift: 100, segmentLength: 100 });
 
       assert.deepEqual([ key(0), delta(3600) ].map((frame) => kinds(writer.push(frame))), [ [], [] ]);
       assert.throws(() => writer.push(changed), { constructor: ProtectProtocolError, message: /parameter sets changed outside a keyframe/ }, name);
@@ -918,7 +1102,16 @@ describe("Fmp4Writer refusals", () => {
 
     for(const audioWait of [ 0, -1, Number.NaN, Number.POSITIVE_INFINITY ]) {
 
-      assert.throws(() => new Fmp4Writer({ audioWait, segmentLength: 100 }), { constructor: ProtectProtocolError, message: /audio wait/ }, String(audioWait));
+      assert.throws(() => new Fmp4Writer({ audioDrift: 100, audioWait, segmentLength: 100 }), { constructor: ProtectProtocolError, message: /audio wait/ },
+        String(audioWait));
+    }
+  });
+
+  test("an audio drift that is not a positive, finite length is refused", () => {
+
+    for(const audioDrift of [ 0, -1, Number.NaN, Number.POSITIVE_INFINITY ]) {
+
+      assert.throws(() => new Fmp4Writer({ audioDrift, segmentLength: 100 }), { constructor: ProtectProtocolError, message: /audio drift/ }, String(audioDrift));
     }
   });
 
@@ -926,7 +1119,7 @@ describe("Fmp4Writer refusals", () => {
 
     for(const segmentLength of [ 0, -1, Number.NaN, Number.POSITIVE_INFINITY ]) {
 
-      assert.throws(() => new Fmp4Writer({ segmentLength }), { constructor: ProtectProtocolError, message: /segment length/ }, String(segmentLength));
+      assert.throws(() => new Fmp4Writer({ audioDrift: 100, segmentLength }), { constructor: ProtectProtocolError, message: /segment length/ }, String(segmentLength));
     }
 
     // A step of 2 ** 32 - 1 ticks fits a trun entry's duration and is written; one tick more is refused.
@@ -937,7 +1130,7 @@ describe("Fmp4Writer refusals", () => {
     // first close.
     for(const sps of [ h264Sps({ ...H264_HIGH, widthInMbsMinus1: 4096 }), h264Sps({ ...H264_HIGH, heightInMapUnitsMinus1: 4096 }) ]) {
 
-      const writer = new Fmp4Writer({ segmentLength: 100 });
+      const writer = new Fmp4Writer({ audioDrift: 100, segmentLength: 100 });
 
       assert.deepEqual([ key(0, lengthPrefixed(sps, PPS, IDR)), delta(3600), delta(7200) ].map((frame) => kinds(writer.push(frame))), [ [], [], [] ]);
       assert.throws(() => writer.push(delta(10800)), { constructor: ProtectProtocolError, message: /16-bit/ });

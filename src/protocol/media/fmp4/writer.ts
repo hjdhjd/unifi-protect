@@ -47,10 +47,16 @@
  *
  * The writer opens on a keyframe: every frame before the first video keyframe is dropped, though each audio frame's configuration is learned as it arrives, the
  * newest winning. That keyframe's timestamp is the origin of one timeline for the writer's life, and every track is placed against it, so audio keeps its offset
- * from video. A sample's duration is the step from its frame's timestamp to that of its track's next frame, so each track holds its newest frame until the next
- * one arrives. A segment closes once the video durations it holds reach the segment length, taking every finished audio sample with it, so every segment holds
- * video. An init is written when its first segment closes, ahead of that segment, with the audio configuration learned by the earlier of the first audio frame it
- * accepts and that close, or with no audio track when none was learned by then.
+ * from video. A video sample's duration is the step from its frame's timestamp to the next video frame's, so the video track holds its newest frame until the next
+ * one arrives. An audio track counts at its codec's rate, and an audio sample lasts what its codec states, 1024 samples for an AAC frame and the duration its TOC
+ * names for an Opus packet, so audio samples lie end to end whatever jitter their stamps carry, while the stamps hold them to the video within the writer's audio
+ * drift. An audio frame accepted with none held is placed at its stamp, or where the audio last ended when that is later, so audio after a restart that discards
+ * its held frame never steps back, and each later one where the held frame ends. Either way a stamp further than the drift past where the audio ended is a gap,
+ * which the held frame stretches to cover, and one further than the drift short of it is surplus audio, dropped until the stamps catch up.
+ * So the audio track holds its newest frame as well, until the next one shows where it ends. A segment closes once the video durations it holds reach the
+ * segment length, taking every finished audio sample with it, so every segment holds video. An init is written when its first segment closes, ahead of that
+ * segment, with the audio configuration learned by the earlier of the first audio frame it accepts and that close, or with no audio track when none was learned
+ * by then.
  *
  * An init states its audio track once, and a track that appears after the init is written starts a new init, which a consumer of one format cannot follow. So a
  * writer given an audio wait holds an unwritten init's segment open while it has learned no audio configuration, until its video reaches the longer of the segment
@@ -72,13 +78,13 @@
  *
  * @module ProtectFmp4Writer
  */
+import { AAC_FRAME_SAMPLES, readAacConfiguration, readAdtsHeader } from "../codecs/aac.ts";
 import { AUDIO_FORMATS, VIDEO_FORMATS } from "../codecs/codecs.ts";
 import type { AudioConfiguration, LivestreamAudioCodec, LivestreamVideoCodec, VideoConfiguration, VideoFrameParts } from "../codecs/codecs.ts";
 import type { AudioFrame, ClockSync, StreamItem, VideoFrame } from "../frames.ts";
 import { BOX_HEADER_SIZE, FULL_BOX_HEADER_SIZE, box, fixed16, fullBox, u16, u32, u8, writeBoxHeader, writeFullBoxHeader, writeUInt64 } from "../boxes.ts";
 import { DECODER_CONFIG_FIXED_SIZE, DescriptorTag, OBJECT_TYPE_MPEG4_AUDIO } from "./init-segment.ts";
-import { opusChannels, readOpusConfiguration } from "../codecs/opus.ts";
-import { readAacConfiguration, readAdtsHeader } from "../codecs/aac.ts";
+import { opusChannels, opusPacketDuration, readOpusConfiguration } from "../codecs/opus.ts";
 import { readAv1Configuration, splitAv1Frame } from "../codecs/av1.ts";
 import { readH264Configuration, splitH264Frame } from "../codecs/h264.ts";
 import { readH265Configuration, splitH265Frame } from "../codecs/h265.ts";
@@ -95,13 +101,15 @@ export type Fmp4Segment = { readonly codec: string; readonly data: Buffer; reado
   { readonly data: Buffer; readonly mdat: Buffer; readonly moof: Buffer; readonly type: "media" };
 
 /**
- * The writer's options: `segmentLength`, the video duration in milliseconds at which a media segment closes, and `audioWait`, the longest video duration in
- * milliseconds an unwritten init's segment stays open for an audio configuration while the writer has learned none. Left out, nothing waits.
+ * The writer's options: `audioDrift`, the furthest in milliseconds an audio sample is placed from its stamp, past which a stamp is a gap or surplus audio;
+ * `audioWait`, the longest video duration in milliseconds an unwritten init's segment stays open for an audio configuration while the writer has learned none,
+ * nothing waiting when it is left out; and `segmentLength`, the video duration in milliseconds at which a media segment closes.
  *
  * @category Transport
  */
 export interface Fmp4WriterOptions {
 
+  readonly audioDrift: number;
   readonly audioWait?: number;
   readonly segmentLength: number;
 }
@@ -183,7 +191,7 @@ const TRUN_ENTRY_SIZE = 12;
 // The longest duration a `trun` entry's 32 bits hold.
 const MAX_SAMPLE_DURATION = (2 ** 32) - 1;
 
-// A segment length counts milliseconds, and a clock ticks per second.
+// A segment length and the audio drift count milliseconds, and a clock ticks per second.
 const MILLISECONDS_PER_SECOND = 1000;
 
 // A clock record's 32-bit timestamp wraps at 2 ** 32 ticks.
@@ -209,8 +217,8 @@ const VIDEO_CODECS: Readonly<Record<LivestreamVideoCodec, { readonly read: (para
 const VIDEO_SAMPLE_ENTRIES = Object.fromEntries([...VIDEO_FORMATS].toReversed().map(([ type, { codec, config } ]) => [ codec, { config, type } ])) as
   Readonly<Record<LivestreamVideoCodec, { readonly config: string; readonly type: string }>>;
 
-// What the writer does with each audio codec: read the configuration fields and the sample a frame carries, read the configuration a track is written from, and
-// write the box carrying the configuration's record.
+// What the writer does with each audio codec: read the duration, the configuration fields and the sample a frame carries, read the configuration a track is
+// written from, and write the box carrying the configuration's record.
 const AUDIO_CODECS: Readonly<Record<LivestreamAudioCodec, { readonly read: (data: Buffer) => AudioConfiguration; readonly readFrame: (data: Buffer) => AudioFrameParts;
   readonly recordBox: (record: Buffer) => Buffer; }>> = {
 
@@ -221,9 +229,10 @@ const AUDIO_CODECS: Readonly<Record<LivestreamAudioCodec, { readonly read: (data
 // The sample entry the writer writes for each audio codec: the one the media group's map names for it, so the writer and the init reader spell each entry once.
 const AUDIO_SAMPLE_ENTRIES = Object.fromEntries([...AUDIO_FORMATS].map(([ type, codec ]) => [ codec, type ])) as Readonly<Record<LivestreamAudioCodec, string>>;
 
-// An audio frame's configuration fields, as its codec's reader states them, and its sample.
+// An audio frame's duration in samples at its codec's rate, its configuration fields, as its codec's reader states them, and its sample.
 interface AudioFrameParts {
 
+  readonly duration: number;
   readonly fields: readonly number[];
   readonly sample: Buffer;
 }
@@ -280,7 +289,8 @@ interface Sample extends SampleData {
   readonly duration: number;
 }
 
-// A frame a track holds until its next frame gives its duration. A held audio frame also carries its stream, which a new init takes when the frame is kept.
+// A frame a track holds until its next frame finishes it: a video frame with the step to the next, and an audio frame with its codec's duration or the span to
+// its next frame's stamp. A held audio frame also carries that duration and its stream, which a new init takes when the frame is kept.
 interface HeldFrame extends SampleData {
 
   readonly timestamp: number;
@@ -288,6 +298,7 @@ interface HeldFrame extends SampleData {
 
 interface HeldAudioFrame extends HeldFrame {
 
+  readonly duration: number;
   readonly format: AudioFormat;
 }
 
@@ -340,6 +351,11 @@ interface TrackRun {
 export class Fmp4Writer {
 
   #audio: AudioFormat | undefined;
+  readonly #audioDrift: number;
+
+  // Where the audio track last ended, the newest held frame's end on its codec's clock, before which a frame with none held never starts: a held frame a restart
+  // discards leaves it in place, so the audio after the restart never steps back.
+  #audioEnd: Instant | undefined;
   #clock: ClockSync | undefined;
   #init: OpenInit | undefined;
   readonly #segmentLength: number;
@@ -353,10 +369,11 @@ export class Fmp4Writer {
    *
    * @param options - The writer's options.
    *
-   * @throws {@link ProtectProtocolError} if `segmentLength`, or an `audioWait` given, is not a positive, finite number of milliseconds.
+   * @throws {@link ProtectProtocolError} if `audioDrift`, `segmentLength`, or an `audioWait` given, is not a positive, finite number of milliseconds.
    */
   constructor(options: Fmp4WriterOptions) {
 
+    this.#audioDrift = milliseconds(options.audioDrift, "audio drift");
     this.#segmentLength = milliseconds(options.segmentLength, "segment length");
     this.#waitLength = Math.max(this.#segmentLength, (options.audioWait === undefined) ? 0 : milliseconds(options.audioWait, "audio wait"));
   }
@@ -371,8 +388,8 @@ export class Fmp4Writer {
    *
    * @throws {@link ProtectProtocolError} if the frame's payload is one its codec's reader refuses, a keyframe that opens an init carries no parameter sets its
    *   codec's reader can read, a record other than a keyframe carrying a sample carries parameter sets of the open init's codec that the init was not read from,
-   *   a frame's timestamp does not step forward from its track's previous frame by a duration a sample can state, or an init would be written for a coded size its
-   *   sample entry cannot hold.
+   *   a video frame's timestamp does not step forward from the previous video frame's by a duration a sample can state, an audio frame's stamp lies further past
+   *   the held audio frame's decode time than a sample can state, or an init would be written for a coded size its sample entry cannot hold.
    */
   push(item: StreamItem): Fmp4Segment[] {
 
@@ -397,14 +414,15 @@ export class Fmp4Writer {
     return segments;
   }
 
-  /* An audio frame's configuration is learned first. The frame is then judged for an audio change, then dropped when it starts before its init's keyframe, and only
-   * then does it finish the held frame with its step. The change is judged before the step is measured because a new rate changes the clock the step counts in,
-   * so a change measured as a step would read as a step backwards.
+  /* An audio frame's configuration is learned first, and its duration read with it, so a packet its codec's reader refuses is refused on every frame. The frame
+   * is then judged for an audio change, then dropped when it starts before its init's keyframe, and only then placed against the held frame. The change is judged
+   * before the frame is placed because a changed stream can count at another clock, its stamps' or its codec's, so a change placed against the held frame would
+   * compare ticks of two clocks.
    */
   #pushAudio(frame: AudioFrame): void {
 
     const codec = AUDIO_CODECS[frame.codec];
-    const { fields, sample } = codec.readFrame(frame.data);
+    const { duration, fields, sample } = codec.readFrame(frame.data);
     const stream = { codec: frame.codec, fields, rate: frame.rate };
 
     if((this.#audio === undefined) || !sameStream(this.#audio, stream)) {
@@ -441,13 +459,35 @@ export class Fmp4Writer {
       init.audio = { format, kind: "fixed" };
     }
 
-    if(init.heldAudio !== undefined) {
+    // The frame's stamp on the audio track's clock, its codec's rate. The offset from the origin is taken on the clock the timestamp counts at and only then
+    // converted, so a frame the keyframe check passes never lies before the origin, as a difference of two conversions, each rounded down, can. A frame with none
+    // held starts at its stamp, or where the audio last ended when that is later, so audio after a restart that discards its held frame never steps back.
+    const rate = format.configuration.sampleRate;
+    const stamp = rescale({ rate: frame.rate, timestamp: frame.timestamp - rescale(init.origin, frame.rate) }, rate);
+    const held = init.heldAudio;
+    const end = (held !== undefined) ? (held.decodeTime + held.duration) : ((this.#audioEnd === undefined) ? stamp : rescale(this.#audioEnd, rate));
+    const drift = (this.#audioDrift * rate) / MILLISECONDS_PER_SECOND;
+    let decodeTime = Math.max(stamp, end);
 
-      init.segment.audio.push({ ...init.heldAudio, duration: sampleDuration(frame.timestamp - init.heldAudio.timestamp) });
+    // The held frame ends where its codec's duration does, or, with none held, the newest held frame did, and the drift counts in ticks of the codec's rate. A
+    // stamp short of that end by more than the drift is surplus audio, dropped until the stamps catch up. A stamp past it by more than the drift is a gap, which
+    // the held frame stretches to cover, and the frame is placed at its stamp. Any other frame follows end to end, so the jitter its stamp carries never moves a
+    // sample.
+    if((end - stamp) > drift) {
+
+      return;
     }
 
-    init.heldAudio = { decodeTime: frame.timestamp - rescale(init.origin, frame.rate), flags: SampleFlag.AUDIO, format, parts: [sample], size: sample.length,
-      timestamp: frame.timestamp };
+    if(held !== undefined) {
+
+      const gap = (stamp - end) > drift;
+
+      init.segment.audio.push(gap ? { ...held, duration: sampleDuration(stamp - held.decodeTime) } : held);
+      decodeTime = gap ? stamp : end;
+    }
+
+    init.heldAudio = { decodeTime, duration, flags: SampleFlag.AUDIO, format, parts: [sample], size: sample.length, timestamp: frame.timestamp };
+    this.#audioEnd = { rate, timestamp: decodeTime + duration };
   }
 
   /* A video frame's parameter sets are judged against the open init before a frame with no sample is dropped, so a record carrying sets alone is judged as any
@@ -537,6 +577,7 @@ export class Fmp4Writer {
     const heldAudio = init.heldAudio;
 
     // The held audio frame is judged against the new init as an arriving frame is: it is kept, and fixes the new init's audio, unless it starts before the keyframe.
+    // A kept frame keeps its decode time, so the audio stays end to end across the restart.
     if((heldAudio !== undefined) && (heldAudio.timestamp >= rescale(next.keyframe, heldAudio.format.rate))) {
 
       next.audio = { format: heldAudio.format, kind: "fixed" };
@@ -636,18 +677,20 @@ function sameStream(first: AudioStream, second: AudioStream): boolean {
     first.fields.every((field, index) => field === second.fields[index]);
 }
 
-// An AAC frame's configuration fields, its object type, sampling-frequency index and channel configuration, and its sample, the frame past its ADTS header.
+// An AAC frame's duration, the samples every frame decodes to, its configuration fields, its object type, sampling-frequency index and channel configuration, and
+// its sample, the frame past its ADTS header.
 function readAdtsFrame(data: Buffer): AudioFrameParts {
 
   const header = readAdtsHeader(data);
 
-  return { fields: [ header.objectType, header.samplingFrequencyIndex, header.channelConfiguration ], sample: data.subarray(header.headerLength) };
+  return { duration: AAC_FRAME_SAMPLES, fields: [ header.objectType, header.samplingFrequencyIndex, header.channelConfiguration ],
+    sample: data.subarray(header.headerLength) };
 }
 
-// An Opus packet's configuration field, its channel count, and its sample, the packet whole.
+// An Opus packet's duration, the one its TOC byte names, its configuration field, its channel count, and its sample, the packet whole.
 function readOpusFrame(data: Buffer): AudioFrameParts {
 
-  return { fields: [opusChannels(data)], sample: data };
+  return { duration: opusPacketDuration(data), fields: [opusChannels(data)], sample: data };
 }
 
 /* Convert an instant to another clock, rounding down: floor(timestamp * rate / instant's rate), computed by splitting off the whole seconds first so no product
@@ -722,8 +765,8 @@ function videoTrak(video: VideoTrack): Buffer {
     volume: 0, width });
 }
 
-// The audio track: its sample entry at version 0 with the channel count, a sample size of 16 and the sample rate in 16.16, then the box carrying the record. A rate
-// past the integer half's 16 bits writes 0 there; a reader takes such a rate from the record, never from this field.
+// The audio track, counting at its codec's rate: its sample entry at version 0 with the channel count, a sample size of 16 and the sample rate in 16.16, then the
+// box carrying the record. A rate past the integer half's 16 bits writes 0 there; a reader takes such a rate from the record, never from this field.
 function audioTrak(audio: AudioFormat): Buffer {
 
   const { channels, codec, record, sampleRate } = audio.configuration;
@@ -731,7 +774,7 @@ function audioTrak(audio: AudioFormat): Buffer {
   const sampleEntry = box(AUDIO_SAMPLE_ENTRIES[codec], Buffer.alloc(6), u16(1), Buffer.alloc(8), u16(channels), u16(AUDIO_SAMPLE_SIZE), u16(0), u16(0),
     fixed16((sampleRate > MAX_UINT16) ? 0 : sampleRate), recordBox(record));
 
-  return trak({ entry: sampleEntry, handler: SOUND_HANDLER, height: 0, id: AUDIO_TRACK_ID, mediaHeader: fullBox("smhd", 0, 0, u16(0), u16(0)), rate: audio.rate,
+  return trak({ entry: sampleEntry, handler: SOUND_HANDLER, height: 0, id: AUDIO_TRACK_ID, mediaHeader: fullBox("smhd", 0, 0, u16(0), u16(0)), rate: sampleRate,
     volume: FULL_VOLUME, width: 0 });
 }
 
