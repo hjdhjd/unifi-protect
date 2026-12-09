@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## 5.7.3 (2026-12-09)
+  * Fix: third-party cameras on UBV livestreams. `upstream: "ubv"`, `audio: "opus"` and `output: "frames"` streams from a third-party camera now run at the right speed instead of stalling, with each frame's `rate` the real one.
+  * Fix: Opus from third-party cameras. Opus livestreams from third-party cameras now play through in sync with the video, instead of ending on the uneven audio timing Protect sends.
+  * Housekeeping.
+
 ## 5.7.2 (2026-11-30)
   * New feature: wall-clock time in UBV livestreams. Segments from `audio: "opus"` and `upstream: "ubv"` streams now carry the camera's own time in a `prft` box, so you know when each one was captured, across reconnects too.
   * Improvement: quieter connection logs. A lost connection or a dropped realtime events stream now logs one short line saying why and what happens next, and throttling now logs only at debug - listen for `throttleEntered` and `throttleExited` to tell your own users.
