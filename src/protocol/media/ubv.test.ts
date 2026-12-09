@@ -2,7 +2,7 @@
  *
  * ubv.test.ts: Tests for the UBV reader - each track's record read as its frame under either header, the clock record read as its wall clock, the records read
  * past, a malformed clock's among them, the timestamp's halves, the payload's padding, the zero-copy views and the copy a cut header is held as, a stream cut
- * anywhere, and each refusal.
+ * anywhere, each refusal, and each record's rate read from its clock code or, for a code outside the table, from its track.
  */
 import { AV1_FRAME, H264_IDR, H264_NON_IDR, H265_TRAIL_R, adtsFrame, h264Unit, h265Unit, lengthPrefixed, obu, opusPacket,
   temporalDelimiter } from "./codecs/codecs.helpers.ts";
@@ -55,15 +55,42 @@ const UNKNOWN_RECORD = ubvRecord({ payload: Buffer.from([ 9, 8, 7, 6, 5 ]), time
 const UNKNOWN_SHORT_RECORD = ubvRecord({ longHeader: false, payload: Buffer.from([ 1, 2 ]), track: 77 });
 const EMPTY_RECORD = ubvRecord({ longHeader: false, payload: Buffer.alloc(0), track: 512 });
 
-// A non-key H.264 frame whose kind byte and code carry values the reader passes over.
+// A non-key H.264 frame whose kind byte and counter carry values the reader passes over, and whose clock code is one outside the table, so it counts at its
+// track's clock.
 const SLICE_PAYLOAD = lengthPrefixed(h264Unit(H264_NON_IDR, Buffer.from([ 0x9a, 0x02 ])));
-const SLICE_RECORD = ubvRecord({ code: 0xabcdef, kind: 0x5a, payload: SLICE_PAYLOAD, timestamp: 360010800, track: UBV_H264 });
+const SLICE_RECORD = ubvRecord({ clock: 0xab, counter: 0xcdef, kind: 0x5a, payload: SLICE_PAYLOAD, timestamp: 360010800, track: UBV_H264 });
 
 // A stream mixing every record above, and the clock record and the frames it yields.
 const STREAM = Buffer.concat([ CLOCK_RECORD, H264_RECORD, H265_RECORD, UNKNOWN_RECORD, AV1_RECORD, AAC_RECORD, EMPTY_RECORD, MALFORMED_CLOCK_RECORD, OPUS_RECORD,
   UNKNOWN_SHORT_RECORD, SLICE_RECORD ]);
 const STREAM_FRAMES: StreamItem[] = [ CLOCK_READ, H264_READ, H265_READ, AV1_READ, AAC_READ, OPUS_READ,
   { codec: "h264", data: SLICE_PAYLOAD, keyframe: false, kind: "video", rate: 90000, timestamp: 360010800 } ];
+
+// Each clock code and the rate it names, restated from the media server's table apart from the reader's own, so a rate either side misstates fails a row.
+const CLOCK_CODE_RATES: ReadonlyMap<number, number> = new Map<number, number>([ [ 2, 1000 ], [ 3, 8000 ], [ 4, 11025 ], [ 5, 12000 ], [ 6, 16000 ], [ 7, 22050 ],
+  [ 8, 24000 ], [ 9, 32000 ], [ 10, 44100 ], [ 11, 48000 ], [ 12, 90000 ], [ 13, 1000000 ], [ 14, 1000000000 ] ]);
+
+// An AAC frame whose ADTS header names a rate other than the Opus track's: AAC-LC in one channel at sampling-frequency index 11 (8000 Hz) behind a seven-byte
+// header, its record near 4000 seconds into that clock, and the frame the reader answers for it.
+const AAC_8000_PAYLOAD = adtsFrame({ channelConfiguration: 1, objectType: 2, payload: Buffer.from([ 0x01, 0x18, 0x20, 0x07 ]), samplingFrequencyIndex: 11 });
+const AAC_8000_READ: MediaFrame = { codec: "aac", data: AAC_8000_PAYLOAD, kind: "audio", rate: 8000, timestamp: 32000128 };
+
+// One record of every track the reader yields an item for, AAC at both of its sampling frequencies, each carrying the clock code and the header given, with
+// the payloads and timestamps of the records above, and the items they read as when the code is outside the table.
+function everyTrack(clock: number, longHeader: boolean): Buffer {
+
+  return Buffer.concat([
+    ubvRecord({ clock, keyframe: true, longHeader, payload: H264_PAYLOAD, timestamp: 360000000, track: UBV_H264 }),
+    ubvRecord({ clock, longHeader, payload: H265_PAYLOAD, timestamp: 360003600, track: UBV_H265 }),
+    ubvRecord({ clock, keyframe: true, longHeader, payload: AV1_PAYLOAD, timestamp: 360007200, track: UBV_AV1 }),
+    ubvRecord({ clock, longHeader, payload: AAC_PAYLOAD, timestamp: 192000040, track: UBV_AAC }),
+    ubvRecord({ clock, longHeader, payload: AAC_8000_PAYLOAD, timestamp: 32000128, track: UBV_AAC }),
+    ubvRecord({ clock, longHeader, payload: OPUS_PAYLOAD, timestamp: 192001440, track: UBV_OPUS }),
+    ubvRecord({ clock, longHeader, payload: clockPayload(3000000000, 250000000), timestamp: 0x1234, track: UBV_CLOCK })
+  ]);
+}
+
+const EVERY_TRACK_READ: StreamItem[] = [ H264_READ, H265_READ, AV1_READ, AAC_READ, AAC_8000_READ, OPUS_READ, CLOCK_READ ];
 
 describe("UbvReader", () => {
 
@@ -273,6 +300,20 @@ describe("UbvReader refusals", () => {
     assert.throws(() => new UbvReader().push(ubvRecord({ payload, track: UBV_AAC })), { constructor: ProtectProtocolError, message: /syncword/ });
   });
 
+  test("refuses an AAC record whose ADTS header is malformed when its clock code names its rate", () => {
+
+    // The malformed AAC frame of the row above, under each code in the table, so a reader that took a known code's rate in place of the header's would pass it.
+    const payload = Buffer.from(AAC_PAYLOAD);
+
+    payload[1] = 0x01;
+
+    for(const code of CLOCK_CODE_RATES.keys()) {
+
+      assert.throws(() => new UbvReader().push(ubvRecord({ clock: code, payload, track: UBV_AAC })), { constructor: ProtectProtocolError, message: /syncword/ },
+        String(code));
+    }
+  });
+
   test("refuses a payload size past 16 MiB as soon as its header is read, and accepts one at 16 MiB", () => {
 
     // Only the 20-byte header arrives, so a reader that did not refuse here would wait for the rest of the record.
@@ -296,5 +337,50 @@ describe("UbvReader AAC clock", () => {
     ]));
 
     assert.deepEqual(frames.map(({ rate }) => rate), [ 24000, 8000 ]);
+  });
+});
+
+describe("UbvReader clock codes", () => {
+
+  test("each code in the table gives its rate to every track's record, under either header", () => {
+
+    for(const [ code, rate ] of CLOCK_CODE_RATES) {
+
+      for(const longHeader of [ false, true ]) {
+
+        assert.deepEqual(new UbvReader().push(everyTrack(code, longHeader)), EVERY_TRACK_READ.map((item) => ({ ...item, rate })),
+          String(code) + " " + String(longHeader));
+      }
+    }
+  });
+
+  test("a code outside the table gives every track the clock it counts at without one, under either header", () => {
+
+    // 0 and 1 below the table's first code, and 15 and 255 past its last.
+    for(const code of [ 0, 1, 15, 255 ]) {
+
+      for(const longHeader of [ false, true ]) {
+
+        assert.deepEqual(new UbvReader().push(everyTrack(code, longHeader)), EVERY_TRACK_READ, String(code) + " " + String(longHeader));
+      }
+    }
+  });
+
+  test("every track of a stream as a third-party camera sends it, each record carrying code 2, reads at 1000", () => {
+
+    // A clock record, then H.264 stepping 50 ms from a keyframe, AAC whose ADTS header names 8000 Hz stepping 128 ms, and Opus stepping 20 ms, interleaved in
+    // timestamp order.
+    const steps: [number, Buffer, number][] = [ [ UBV_CLOCK, clockPayload(1800000000, 500000000), 60000 ], [ UBV_H264, H264_PAYLOAD, 60000 ],
+      [ UBV_AAC, AAC_8000_PAYLOAD, 60000 ], [ UBV_OPUS, OPUS_PAYLOAD, 60000 ], [ UBV_OPUS, OPUS_PAYLOAD, 60020 ], [ UBV_OPUS, OPUS_PAYLOAD, 60040 ],
+      [ UBV_H264, SLICE_PAYLOAD, 60050 ], [ UBV_OPUS, OPUS_PAYLOAD, 60060 ], [ UBV_OPUS, OPUS_PAYLOAD, 60080 ], [ UBV_H264, SLICE_PAYLOAD, 60100 ],
+      [ UBV_OPUS, OPUS_PAYLOAD, 60100 ], [ UBV_OPUS, OPUS_PAYLOAD, 60120 ], [ UBV_AAC, AAC_8000_PAYLOAD, 60128 ] ];
+    const records = steps.map(([ track, payload, timestamp ]) => ubvRecord({ clock: 2, keyframe: payload === H264_PAYLOAD, payload, timestamp, track }));
+    const items = new UbvReader().push(Buffer.concat(records));
+
+    assert.deepEqual(items.map((item) => [ (item.kind === "clock") ? "clock" : item.codec, item.rate, item.timestamp ]), [
+      [ "clock", 1000, 60000 ], [ "h264", 1000, 60000 ], [ "aac", 1000, 60000 ], [ "opus", 1000, 60000 ], [ "opus", 1000, 60020 ], [ "opus", 1000, 60040 ],
+      [ "h264", 1000, 60050 ], [ "opus", 1000, 60060 ], [ "opus", 1000, 60080 ], [ "h264", 1000, 60100 ], [ "opus", 1000, 60100 ], [ "opus", 1000, 60120 ],
+      [ "aac", 1000, 60128 ]
+    ]);
   });
 });

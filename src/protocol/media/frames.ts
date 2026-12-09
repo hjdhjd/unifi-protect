@@ -23,7 +23,8 @@
  * thousands of years, so no frame carries a `bigint`.
  *
  * A clock record states the camera's wall clock at an instant of that same timeline: whole seconds since the Unix epoch and the nanoseconds past them, at a
- * timestamp counting milliseconds of the camera's uptime. It carries no media, so it never becomes a sample; the writer maps it onto the segments it writes.
+ * timestamp counting ticks at its own `rate`, which every camera sends in milliseconds of its uptime. It carries no media, so it never becomes a sample; the
+ * writer maps it onto the segments it writes.
  *
  * @module ProtectFrames
  */

@@ -16,15 +16,38 @@
  * | 1-2         | track     | 16   | the track id                                                                                            |
  * | 3           | kind      | 8    | not read                                                                                                |
  * | 4           | flags     | 8    | `04` marks a 64-bit timestamp and so the 20-byte header, and `20` marks a keyframe                      |
- * | 5-7         | code      | 24   | a per-track code and counter, not read                                                                  |
- * | 8-15        | timestamp | 64   | the 20-byte header: ticks at the track's clock, read as two 32-bit halves                               |
+ * | 5           | clock     | 8    | the clock code, naming the rate the record's timestamp counts at                                        |
+ * | 6-7         | counter   | 16   | a per-track counter, not read                                                                           |
+ * | 8-15        | timestamp | 64   | the 20-byte header: ticks at the record's clock, read as two 32-bit halves                              |
  * | 16-19       | size      | 32   | the 20-byte header: the payload's length in bytes                                                       |
- * | 8-11        | timestamp | 32   | the 16-byte header: ticks at the track's clock                                                          |
+ * | 8-11        | timestamp | 32   | the 16-byte header: ticks at the record's clock                                                         |
  * | 12-15       | size      | 32   | the 16-byte header: the payload's length in bytes                                                       |
  *
- * The track names what a record carries and the clock its timestamp counts at:
+ * A record's clock code is the one Protect's media server writes for the rate its timestamp counts at:
  *
- * | Track   | Payload                                         | Clock                                              |
+ * | Code | Rate       |
+ * |------|------------|
+ * | 2    | 1000       |
+ * | 3    | 8000       |
+ * | 4    | 11025      |
+ * | 5    | 12000      |
+ * | 6    | 16000      |
+ * | 7    | 22050      |
+ * | 8    | 24000      |
+ * | 9    | 32000      |
+ * | 10   | 44100      |
+ * | 11   | 48000      |
+ * | 12   | 90000      |
+ * | 13   | 1000000    |
+ * | 14   | 1000000000 |
+ *
+ * A UniFi camera's video carries the 90 kHz code and its audio the code of its sampling rate, while every track of a third-party camera carries code 2, the
+ * millisecond clock, so each record states its own clock and no list of camera models is needed. A code outside the table keeps the clock the track table below
+ * gives its track.
+ *
+ * The track names what a record carries and the clock its timestamp counts at when its record carries no known clock code:
+ *
+ * | Track   | Payload                                         | Clock without a known code                         |
  * |---------|-------------------------------------------------|----------------------------------------------------|
  * | 7       | an H.264 frame                                  | 90000                                              |
  * | 1000    | an AAC frame in its ADTS header                 | the sampling frequency its ADTS header names       |
@@ -63,9 +86,10 @@ const RECORD_MARKER = 0xa0;
 const SHORT_HEADER_SIZE = 16;
 const LONG_HEADER_SIZE = 20;
 
-// The header's fields at fixed offsets: the track id, the flags and the timestamp, whose width the flags select.
+// The header's fields at fixed offsets: the track id, the flags, the clock code and the timestamp, whose width the flags select.
 const HeaderOffset = {
 
+  CLOCK: 5,
   FLAGS: 4,
   TIMESTAMP: 8,
   TRACK: 1
@@ -89,10 +113,28 @@ const PAYLOAD_ALIGNMENT = 4;
  */
 const UBV_PAYLOAD_LIMIT = 16777216;
 
-// The clock every video track counts its timestamps at.
+// The rate each clock code names, the media server's own table. A code absent here keeps the clock its record's track counts at.
+const CLOCK_RATES: ReadonlyMap<number, number> = new Map<number, number>([
+
+  [ 2, 1000 ],
+  [ 3, 8000 ],
+  [ 4, 11025 ],
+  [ 5, 12000 ],
+  [ 6, 16000 ],
+  [ 7, 22050 ],
+  [ 8, 24000 ],
+  [ 9, 32000 ],
+  [ 10, 44100 ],
+  [ 11, 48000 ],
+  [ 12, 90000 ],
+  [ 13, 1000000 ],
+  [ 14, 1000000000 ]
+]);
+
+// The clock a video track counts at when its record carries no known clock code.
 const VIDEO_CLOCK_RATE = 90000;
 
-// The clock a clock record's timestamp counts at, the camera's uptime in milliseconds.
+// The clock a clock record's timestamp counts at when its record carries no known clock code, the camera's uptime in milliseconds.
 const CLOCK_RECORD_RATE = 1000;
 
 // A clock record's payload: its length, and its fields at fixed offsets, the Unix seconds and then the nanoseconds past them, each 32 bits.
@@ -246,6 +288,7 @@ function recordLength(head: Buffer): number | undefined {
 }
 
 // Read one whole record into the frame or the clock record it carries, checking its trailer first. A record of a track outside the vocabulary yields nothing.
+// The item counts at the rate the record's clock code names, or, for a code outside the table, at the clock its track counts at.
 function readRecord(record: Buffer, items: StreamItem[]): void {
 
   const flags = record.readUInt8(HeaderOffset.FLAGS);
@@ -266,29 +309,32 @@ function readRecord(record: Buffer, items: StreamItem[]): void {
 
   const data = record.subarray(headerSize, headerSize + record.readUInt32BE(headerSize - COUNT_SIZE));
   const timestamp = (headerSize === LONG_HEADER_SIZE) ? readUInt64(record, HeaderOffset.TIMESTAMP) : record.readUInt32BE(HeaderOffset.TIMESTAMP);
+  const rate = CLOCK_RATES.get(record.readUInt8(HeaderOffset.CLOCK));
 
   if(track.kind === "clock") {
 
-    readClock(data, timestamp, items);
+    readClock(data, timestamp, rate ?? CLOCK_RECORD_RATE, items);
 
     return;
   }
 
   if(track.kind === "video") {
 
-    items.push({ codec: track.codec, data, keyframe: (flags & RecordFlag.KEYFRAME) !== 0, kind: "video", rate: VIDEO_CLOCK_RATE, timestamp });
+    items.push({ codec: track.codec, data, keyframe: (flags & RecordFlag.KEYFRAME) !== 0, kind: "video", rate: rate ?? VIDEO_CLOCK_RATE, timestamp });
 
     return;
   }
 
-  // An Opus track counts at the rate Opus decodes at, and an AAC track at the sampling frequency each frame's ADTS header names, which also refuses a malformed
-  // header.
-  items.push({ codec: track.codec, data, kind: "audio", rate: (track.codec === "aac") ? readAdtsHeader(data).sampleRate : OPUS_DECODE_RATE, timestamp });
+  // An AAC record's ADTS header is read whatever its clock code, so a malformed header is refused on every record, and the sampling frequency it names is the
+  // track's clock when the code names none. An Opus track's clock without a known code is the rate Opus decodes at.
+  const trackRate = (track.codec === "aac") ? readAdtsHeader(data).sampleRate : OPUS_DECODE_RATE;
+
+  items.push({ codec: track.codec, data, kind: "audio", rate: rate ?? trackRate, timestamp });
 }
 
-// Read a clock record's payload into the wall clock it states at the record's timestamp. A payload of another length, or a nanoseconds count that reaches a second,
-// is one the reader cannot use, and yields nothing rather than ending the stream.
-function readClock(data: Buffer, timestamp: number, items: StreamItem[]): void {
+// Read a clock record's payload into the wall clock it states at the record's timestamp, which counts at the rate given. A payload of another length, or a
+// nanoseconds count that reaches a second, is one the reader cannot use, and yields nothing rather than ending the stream.
+function readClock(data: Buffer, timestamp: number, rate: number, items: StreamItem[]): void {
 
   if(data.length !== CLOCK_PAYLOAD_SIZE) {
 
@@ -302,7 +348,7 @@ function readClock(data: Buffer, timestamp: number, items: StreamItem[]): void {
     return;
   }
 
-  items.push({ kind: "clock", nanoseconds, rate: CLOCK_RECORD_RATE, seconds: data.readUInt32BE(ClockOffset.SECONDS), timestamp });
+  items.push({ kind: "clock", nanoseconds, rate, seconds: data.readUInt32BE(ClockOffset.SECONDS), timestamp });
 }
 
 // The header length a record's flags select.

@@ -16,12 +16,13 @@ export const UBV_OPUS = 1002;
 
 /* The fields of one record. The builder writes the 20-byte header with its 64-bit timestamp unless `longHeader` is false, which writes the 16-byte header with its
  * 32-bit timestamp; the marker `a0` unless `marker` states another; the keyframe flag when `keyframe` is set; the payload's own length unless `size` states another;
- * and a trailer counting the header and the padded payload unless `trailer` states another. `kind` fills byte 3 and `code` bytes 5 to 7, neither of which the
- * reader reads; each is 0 unless given, as is `timestamp`.
+ * and a trailer counting the header and the padded payload unless `trailer` states another. `clock` fills byte 5, the clock code the reader reads, and `kind`
+ * byte 3 and `counter` bytes 6 and 7, neither of which the reader reads; each is 0 unless given, as is `timestamp`.
  */
 export interface UbvRecordFields {
 
-  readonly code?: number;
+  readonly clock?: number;
+  readonly counter?: number;
   readonly keyframe?: boolean;
   readonly kind?: number;
   readonly longHeader?: boolean;
@@ -38,7 +39,8 @@ export interface UbvRecordFields {
 // the size at 12.
 export function ubvRecord(fields: UbvRecordFields): Buffer {
 
-  const { code = 0, keyframe = false, kind = 0, longHeader = true, marker = 0xa0, payload, size = payload.length, timestamp = 0, track, trailer } = fields;
+  const { clock = 0, counter = 0, keyframe = false, kind = 0, longHeader = true, marker = 0xa0, payload, size = payload.length, timestamp = 0, track,
+    trailer } = fields;
   const headerSize = longHeader ? 20 : 16;
   const padding = (4 - (payload.length % 4)) % 4;
   const header = Buffer.alloc(headerSize);
@@ -48,7 +50,8 @@ export function ubvRecord(fields: UbvRecordFields): Buffer {
   header.writeUInt16BE(track, 1);
   header.writeUInt8(kind, 3);
   header.writeUInt8((longHeader ? 0x04 : 0) | (keyframe ? 0x20 : 0), 4);
-  header.writeUIntBE(code, 5, 3);
+  header.writeUInt8(clock, 5);
+  header.writeUInt16BE(counter, 6);
 
   if(longHeader) {
 
